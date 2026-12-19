@@ -1,0 +1,16 @@
+data/
+data_public/
+__pycache__/
+# 회사에서 받은 엑셀 양식(거래처 목록 포함)은 공개 저장소에 올리지 않는다
+forms/
+# 로컬 LLM 키
+llm.json
+# ERP API 키
+erp.json
+.omc/
+# 처음 계정의 비밀번호
+passwords.json
+# 우리 서버와 노트북 전용 실행 파일(내부 주소가 있다)
+run.sh
+run_link.cmd
+run_public.sh

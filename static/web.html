@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>법인차량 운행일지</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="nav">
+  <strong>법인차량 운행일지</strong>
+  <nav>
+    <a href="#employee">일반 사원</a>
+    <a href="#admin" id="navAdmin">관리자</a>
+  </nav>
+  <div class="row me"><span id="meName"></span><button type="button" class="btn secondary" id="logout">로그아웃</button></div>
+</header>
+
+<main id="view"></main>
+
+<dialog id="detail">
+  <div class="head"><h2 id="dTitle">운행 상세</h2><div class="row">
+    <button type="button" class="btn secondary" id="dVerify">확인 처리</button>
+    <button type="button" class="btn primary" id="dSave">수정 저장</button>
+    <button type="button" class="btn secondary" id="dClose">닫기</button></div></div>
+  <div id="dBody"></div>
+</dialog>
+
+<p id="toast" class="toast" role="status" hidden></p>
+
+<dialog id="viewer">
+  <div class="head"><h2>사진 크게 보기</h2><button type="button" class="btn secondary" id="viewerClose">닫기</button></div>
+  <div id="viewerImg"></div>
+</dialog>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/static/common.js"></script>
+<script src="/static/reserve.js"></script>
+<script src="/static/chat.js"></script>
+<script>
+const view = $("view");
+const F = { kind: "", vehicle_id: "", user: "", date_from: "", date_to: "" };  // 관리자 조회 조건. 운행 기록·지도·엑셀이 같이 쓴다
+const STATE = { "운행 중": "info", "미확인": "warn", "확인": "ok" };
+const NAME = { start: "출발", end: "도착" };
+let meta, empTab = "trips", empKind = "개인", empMonth = today().slice(0, 7), adminTab = "trips", editCar = "", flash = null, mapData = null, tripRows = [], editing = null, carView = "", spot = null, rvRows = [], rvUI = null;
+
+const qs = o => Object.entries(o).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+const thumb = (name, alt) => name ? `<img class="thumb" src="/img/${esc(name)}" alt="${esc(alt)}" loading="lazy">` : "";
+const opt = (v, text, cur) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(text)}</option>`;
+const table = (heads, rows, cls = "") => `<div class="scroll"><table class="${cls}"><thead><tr>${heads.map(h =>
+  `<th${h.startsWith("#") ? ' class="num"' : ""}>${esc(h.replace("#", ""))}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+const tabs = (attr, list, cur) => `<div class="tabs">${list.map(([k, n]) =>
+  `<button type="button" data-${attr}="${k}" class="${cur === k ? "on" : ""}">${n}</button>`).join("")}</div>`;
+const way = t => [t.origin, t.via, t.destination].filter(Boolean).map(esc).join(" → ");
+const km = n => n == null ? "" : num(n) + " km";
+const zoom = img => { $("viewerImg").innerHTML = `<img src="${esc(img.src)}" alt="${esc(img.alt)} 크게 보기">`; $("viewer").showModal(); };
+
+// ---------- 일반 사원 ----------
+async function employee() {
+  const user = localStorage.user || meta.employees[0].name;
+  view.innerHTML = `
+    <div class="head"><h1>일반 사원</h1><div class="row">
+      <select id="user" aria-label="사원">${options(meta.employees.map(e => e.name), user)}</select>
+      ${tabs("emp", [["trips", "내 운행 기록"], ["reserve", "차량 이용 신청"]], empTab)}</div></div>
+    <div id="empBody" class="stack"></div>`;
+  $("user").onchange = () => { localStorage.user = $("user").value; employee(); };
+  if (empTab === "reserve") return mountReserve($("empBody"), () => $("user").value).refresh();
+  const rows = await api("/api/trips?" + qs({ user, kind: empKind, date_from: empMonth && empMonth + "-01", date_to: empMonth && empMonth + "-31" }));
+  const done = rows.filter(t => t.distance != null);
+  const sum = f => done.reduce((n, t) => n + t[f], 0);
+  $("empBody").innerHTML = `<section class="panel">
+    <div class="head"><h2>내 운행 기록</h2><div class="row">
+      <input type="month" id="empMonth" value="${empMonth}" aria-label="조회할 달">
+      <select id="empKind" aria-label="차량 구분">${opt("개인", "개인차량", empKind)}${opt("법인", "법인차량", empKind)}${opt("", "전체", empKind)}</select>
+      <a class="btn primary" href="/api/expenses.xlsx?${qs({ user, month: empMonth })}">개인차량 경비 정산서 엑셀</a></div></div>
+    <p class="note"><span class="badge info">주행거리 ${num(sum("distance"))} km</span> <span class="badge info">유류환산 ${num(sum("fuel"))}원 (1km에 ${num(meta.settings.rate)}원)</span> <span class="badge info">경비 합계 ${num(sum("expense"))}원</span></p>
+    ${!rows.length ? `<p class="empty">이 달에 등록된 운행 기록이 없습니다</p>` : table(
+      ["출발", "도착", "구분", "차량", "구간", "#주행거리", "#유류환산", "#통행요금", "#주차요금", "#일비·휴일·기타", "#합계", "프로젝트", "상태"],
+      rows.map(t => `<tr><td>${when(t.start_at)}</td><td>${t.end_at ? when(t.end_at) : ""}</td><td>${t.kind}</td><td>${esc(t.plate)}<small>${esc(t.model)}</small></td>
+        <td>${way(t)}${t.doc_no ? `<small>문서번호 ${esc(t.doc_no)}</small>` : ""}</td><td class="num">${km(t.distance)}</td>
+        <td class="num">${num(t.fuel)}</td><td class="num">${num(t.toll)}</td><td class="num">${num(t.parking)}</td><td class="num">${num(t.daily + t.holiday + t.etc)}</td>
+        <td class="num"><b>${num(t.expense)}</b></td><td>${esc(t.project)}</td><td><span class="badge ${STATE[t.status]}">${t.status}</span></td></tr>`))}</section>`;
+  $("empKind").onchange = () => { empKind = $("empKind").value; employee(); };
+  $("empMonth").onchange = () => { empMonth = $("empMonth").value; employee(); };
+}
+
+// ---------- 관리자 ----------
+const filters = (cars, kind = true) => `<div class="filters">
+    ${kind ? `<label>구분<select data-f="kind">${opt("", "전체", F.kind)}${opt("법인", "법인차량", F.kind)}${opt("개인", "개인차량", F.kind)}</select></label>` : ""}
+    <label>차량<select data-f="vehicle_id">${opt("", "전체", F.vehicle_id)}${cars.map(c => opt(c.id, `${c.plate} ${c.model}`, F.vehicle_id)).join("")}</select></label>
+    <label>사용자<select data-f="user">${opt("", "전체", F.user)}${meta.employees.map(e => opt(e.name, e.name, F.user)).join("")}</select></label>
+    <label>시작일<input type="date" data-f="date_from" value="${F.date_from}"></label>
+    <label>종료일<input type="date" data-f="date_to" value="${F.date_to}"></label>
+  </div>`;
+
+// 빨강은 틀린 값(거리 역전, 시간 오류), 노랑은 사람이 볼 값(AI와 다름, AI 확신 낮음, 직전 운행과 안 이어짐, 이상 주행 의심)
+const tone = (cs, soft) => cs.some(c => c.level === "err") ? "err" : cs.length || soft ? "diff" : "";
+function kmCell(t, k) {
+  const f = k + "_km", cs = t.checks.filter(x => x.field === f), diff = t.ai_diff.includes(k), unsure = t.unsure.includes(k);
+  return `<td class="num ${tone(cs, diff || unsure)}">${t[f] == null ? `<span class="badge neutral">미입력</span>` : num(t[f])}${
+    diff ? `<small title="AI가 처음 읽은 값">AI ${num(t["ai_" + f])}</small>` : unsure ? `<small>AI 확신 낮음</small>` : ""}</td>`;
+}
+function distCell(t) {
+  const cs = t.checks.filter(x => x.field === "distance");
+  return `<td class="num ${tone(cs)}">${t.distance == null ? "" : `<b>${km(t.distance)}</b>`}${t.road_km ? `<small title="지도 경로 편도 거리">지도 ${num(t.road_km)} km</small>` : ""}</td>`;
+}
+function endCell(t) {
+  const cs = t.checks.filter(x => ["end_at", "return"].includes(x.field));
+  return `<td class="${tone(cs)}">${t.end_at ? when(t.end_at) : ""}${t.return_note ? `<small>${esc(t.return_note)}</small>` : ""}</td>`;
+}
+const needsAI = t => (t.start_img && t.ai_start_km == null) || (t.end_img && t.ai_end_km == null);
+
+const tripTable = rows => table(
+  ["상태", "계기판 사진", "출발", "도착", "차량", "사용자", "구간", "#주행 전", "#주행 후", "#주행거리", "확인할 내용", "관리"],
+  rows.map(t => `<tr><td><span class="badge ${STATE[t.status]}">${t.status}</span></td>
+    <td><div class="row">${thumb(t.start_img, "출발 계기판")}${thumb(t.end_img, "도착 계기판")}</div></td>
+    <td>${when(t.start_at)}</td>${endCell(t)}<td>${esc(t.plate)}<small>${t.kind} · ${esc(t.model)}</small></td>
+    <td>${esc(t.user)}<small>${esc(t.dept)}</small></td>
+    <td>${t.gap ? `<span class="badge neutral">미기록 운행</span>` : way(t)}<small>${esc(t.project)}</small></td>
+    ${kmCell(t, "start")}${kmCell(t, "end")}${distCell(t)}
+    <td class="why">${t.checks.map(c => `<small class="${c.level}">${esc(c.msg)}</small>`).join("")}${t.reason ? `<small>예외 사유: ${esc(t.reason)}</small>` : ""}</td>
+    <td><div class="row"><button type="button" class="btn secondary" data-detail="${t.id}">상세·수정</button>
+      ${t.gap_km ? `<button type="button" class="btn secondary" data-fill="${t.id}">빠진 ${num(t.gap_km)} km 채우기</button>` : ""}
+      ${t.status === "미확인" ? `<button type="button" class="btn secondary" data-verify="${t.id}">확인</button>` : ""}</div></td></tr>`), "dense");
+
+async function adminTrips() {
+  const [rows, cars] = await Promise.all([api("/api/trips?" + qs(F)), api("/api/vehicles?everything=true")]);
+  tripRows = rows;
+  const todo = rows.filter(needsAI).length, clean = rows.filter(t => t.clean).length, flagged = rows.filter(t => t.checks.length).length;
+  return `<section class="panel">
+    <div class="head"><h2>운행 기록</h2><div class="row">
+      <span class="badge ${flagged ? "warn" : "ok"}">${flagged ? `표시된 기록 ${flagged}건` : "표시된 기록 없음"}</span>
+      <button type="button" class="btn secondary" id="analyzeAll"${todo ? "" : " disabled"}>미분석 ${todo}건 AI 분석</button>
+      <button type="button" class="btn secondary" id="verifyClean"${clean ? "" : " disabled"}>문제 없는 ${clean}건 확인</button>
+      ${F.user ? `<a class="btn secondary" href="/api/expenses.xlsx?${qs({ user: F.user, month: F.date_from.slice(0, 7) })}">${esc(F.user)} 개인차량 정산서 엑셀</a>`
+               : `<button type="button" class="btn secondary" disabled title="사용자를 고르면 받을 수 있습니다">개인차량 정산서 엑셀</button>`}
+      <a class="btn primary" href="/api/trips.xlsx?${qs(F)}">법인차량 운행기록부 엑셀</a></div></div>
+    ${filters(cars)}
+    ${!rows.length ? `<p class="empty">조건에 맞는 운행 기록이 없습니다</p>` : tripTable(rows)}</section>
+  <section class="panel">
+    <div class="head"><h2>기록 내보내기·불러오기</h2><div class="row">
+      <a class="btn secondary" href="/api/backup.zip">전체 기록 내보내기</a>
+      <label class="btn secondary">기록 불러오기<input type="file" id="restore" accept=".zip" hidden></label></div></div>
+    <p class="note">차량·운행·예약·주유·정비 기록과 사진을 파일 하나(zip)로 내보냅니다. 불러오면 없는 기록만 더하고 이미 있는 기록은 바꾸지 않습니다. 직원 이름과 차량 사진이 들어 있으니 회사 밖에 올리지 마세요.</p>
+  </section>
+  <section class="panel">
+    <div class="head"><h2>판단 기준</h2><div class="row">
+      <button type="button" class="btn secondary" id="setHome">지금 위치를 본사 주차장으로 지정</button>
+      <button type="button" class="btn secondary" id="saveSettings">기준 저장</button></div></div>
+    <div class="filters">
+      <label>개인차량 유류비 단가 (1km에 몇 원)<input type="number" id="setRate" min="0" step="1" value="${meta.settings.rate}"></label>
+      <label>이상 주행 기준: 지도 경로와 차이 (km)<input type="number" id="setGap" min="1" step="1" value="${meta.settings.road_gap}"></label>
+      <label>반납 위치 기준: 본사 주차장에서 (m)<input type="number" id="setReturn" min="50" step="50" value="${meta.settings.return_m}"></label>
+      <label>본사 주차장 위도<input type="number" id="setLat" step="0.00001" value="${meta.settings.home_lat}"></label>
+      <label>본사 주차장 경도<input type="number" id="setLon" step="0.00001" value="${meta.settings.home_lon}"></label>
+    </div>
+    <p class="note">빨강: 거리 역전, 시간 오류, 직전 도착보다 작은 출발 거리. 노랑: 주행거리 0km, 같은 사진, 같은 운행 중복, 직전 도착과 이어지지 않는 출발 거리, 평균 시속 ${meta.max_speed}km 초과, 지도 경로(편도와 왕복 중 가까운 쪽)와 기준 이상 차이, 본사 주차장에서 기준보다 먼 곳에서 반납. 잠깐 들르거나 돌아간 정도는 표시하지 않습니다. 반납 위치는 반납할 때 한 번만 받고 운행 중 위치는 추적하지 않습니다.</p>
+  </section>`;
+}
+
+// 운행기록부: 회사 엑셀 양식과 같은 모양. 평소에는 글자만 보이고(td의 data-show) 누른 칸에만 입력칸이 나온다
+const shown = x => x.type === "date" ? (x.value ? md(x.value) : "/") : x.type === "number" ? (x.value === "" ? "" : Number(x.value).toLocaleString("ko-KR")) : x.tagName === "SELECT" ? (x.selectedOptions[0] || {}).text || "" : x.value;
+const md = day => `${Number(day.slice(5, 7))}/${Number(day.slice(8, 10))}`;
+const paint = td => { const xs = [...td.querySelectorAll("[data-cell]")]; if (xs.length) td.dataset.show = td.title = xs.map(shown).join(" / "); };
+const CARDS = ["법인카드", "개인카드"], FUEL = ["liters", "amount", "card"];
+const cellInput = (type, key, value, label, more = "") => `<input type="${type}" data-cell="${key}" value="${esc(value ?? "")}" data-was="${esc(value ?? "")}" aria-label="${label}" ${more}>`;
+const cellSelect = (key, list, value, label, more = "") => `<select data-cell="${key}" data-was="${esc(value)}" aria-label="${label}" ${more}>
+  ${list.includes(value) ? "" : opt(value, value, value)}${list.map(v => opt(v, key === "card" ? v.slice(0, 2) : v, value)).join("")}</select>`;
+// r: 운행 한 건. id가 없으면 맨 아래의 새 줄이다
+function bookRow(r, vehicle) {
+  const f = r.fuels[0] || {}, many = r.fuels.length > 1 ? `disabled title="주유가 ${r.fuels.length}건이라 합계만 보입니다"` : "";
+  const sum = k => many ? Math.round(r.fuels.reduce((n, x) => n + x[k], 0) * 100) / 100 : f[k];
+  return `<tr ${r.id ? `data-row="${r.id}"` : `class="new" data-new="${esc(vehicle)}"`}>
+    <td>${cellInput("date", "start_day", r.start_at.slice(0, 10), "출발 날짜")}</td><td>${cellInput("time", "start_time", r.start_at.slice(11, 16), "출발 시간")}</td>
+    <td>${cellInput("date", "end_day", r.end_at.slice(0, 10), "도착 날짜")}</td><td>${cellInput("time", "end_time", r.end_at.slice(11, 16), "도착 시간")}</td>
+    <td data-auto="dept">${esc(r.dept)}</td><td>${cellSelect("user", meta.employees.map(e => e.name), r.user, "성명")}</td>
+    <td>${cellInput("number", "start_km", r.start_km, "주행 전 km", 'min="0" max="9999999"')}</td><td>${cellInput("number", "end_km", r.end_km, "주행 후 km", 'min="0" max="9999999"')}</td>
+    <td class="num" data-auto="distance">${r.distance == null ? "" : num(r.distance)}</td>
+    <td>${cellInput("text", "destination", r.destination, "목적지", 'maxlength="80"')}</td>
+    <td><div class="pair">${cellInput("number", "liters", sum("liters"), "주유량 ℓ", `min="0" max="500" step="any" placeholder="ℓ" ${many}`)}<span>/</span>${cellInput("number", "amount", sum("amount"), "주유금액 원", `min="0" max="9999999" placeholder="원" ${many}`)}</div></td>
+    <td>${many ? esc([...new Set(r.fuels.map(x => x.card.slice(0, 2)))].join("/")) : cellSelect("card", ["", ...CARDS], f.card || "", "카드 구분")}</td>
+    <td>${r.id ? `<button type="button" class="btn secondary" data-detail="${r.id}">상세</button>` : `<button type="button" class="btn secondary" data-add-row>행 추가</button>`}</td></tr>`;
+}
+
+async function adminBook() {
+  const [books, cars, rows] = await Promise.all([api("/api/logbook?" + qs({ ...F, kind: "" })), api("/api/vehicles?everything=true"), api("/api/trips?kind=" + encodeURIComponent("법인"))]);
+  tripRows = rows;
+  const corp = cars.filter(c => c.kind === "법인");
+  // 아직 운행이 없는 차량도 빈 표를 보여 줘야 첫 줄을 적을 수 있다
+  const blank = corp.filter(c => (!F.vehicle_id || c.id === F.vehicle_id) && !books.some(b => b.vehicle_id === c.id)).map(c => ({ ...c, vehicle_id: c.id, cells: [] }));
+  return `<section class="panel">
+    <div class="head"><h2>업무용 차량 운행기록부</h2><div class="row">
+      <span class="badge info">앱에서 넣은 내용으로 자동 작성 · 칸을 눌러 바로 수정</span>
+      <a class="btn primary" href="/api/trips.xlsx?${qs(F)}">운행기록부 엑셀</a></div></div>
+    ${filters(corp, false)}</section>
+  ${[...books, ...blank].map(b => `<section class="panel">
+    <div class="scroll"><table class="book"><colgroup>${[58, 62, 58, 62, 92, 74, 82, 82, 78, 150, 124, 88, 88].map(w => `<col style="width:${w}px">`).join("")}</colgroup><thead>
+      <tr><th colspan="12"><h2>업무용 차량 운행기록부 (${esc(b.plate)} / ${esc(b.model)})</h2></th><td rowspan="4"></td></tr>
+      <tr><th colspan="4">운행시간</th><th colspan="2">사용자</th><th colspan="6">운행내역</th></tr>
+      <tr><th colspan="2">출 발</th><th colspan="2">도 착</th><th rowspan="2">부 서</th><th rowspan="2">성 명</th>
+        <th class="up">주행 전</th><th class="up">주행 후</th><th class="up">주행거리</th><th rowspan="2">목 적 지</th><th class="up">주 유</th><th class="up">카드사용</th></tr>
+      <tr><th>날짜</th><th>시간</th><th>날짜</th><th>시간</th>${["km", "km", "km", "ℓ / 금액", "법인or개인"].map(u => `<th class="unit">(${u})</th>`).join("")}</tr>
+    </thead><tbody>${b.cells.map(r => bookRow(r)).join("")}${bookRow({ start_at: "", end_at: "", dept: "", user: "", destination: "", fuels: [] }, b.vehicle_id)}</tbody></table></div></section>`).join("")}`;
+}
+
+const toast = (text, bad) => { const t = $("toast"); t.textContent = text; t.className = bad ? "toast err" : "toast"; t.hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { t.hidden = true; }, bad ? 6000 : 2000); };
+const cellOf = (tr, key) => tr.querySelector(`[data-cell="${key}"]`);
+let saving = Promise.resolve();  // 빠르게 옮겨 다녀도 고친 차례대로 저장한다
+
+// 칸을 벗어나면 그 칸만 저장한다. 실패하면 이유를 적고 원래 값으로 되돌린다. 표는 다시 그리지 않아 입력 위치가 그대로다
+function saveCell(el) {
+  const tr = el.closest("tr"), id = tr.dataset.row, key = el.dataset.cell;
+  if (!id || (el.value === el.dataset.was && !el.validity.badInput)) return;
+  const back = (els, why) => { els.forEach(x => { x.value = x.dataset.was; x.classList.remove("unsure"); paint(x.closest("td")); }); toast(`${el.getAttribute("aria-label")}: ${why}. 원래 값으로 되돌렸습니다`, true); };
+  if (!el.validity.valid) return back([el], el.validationMessage.replace(/\.$/, ""));
+  const fuel = FUEL.includes(key), side = key.match(/^(start|end)_(day|time)$/);
+  const els = fuel ? FUEL.map(k => cellOf(tr, k)) : [el], sent = els.map(x => x.value);
+  let url = "/api/logbook/" + id, method = "PATCH", body;
+  if (fuel) {  // 주유량, 금액, 카드는 한 건의 기록이라 셋이 다 차거나 다 비어야 저장한다
+    const empty = sent.filter(v => v === "").length;
+    els.forEach(x => x.classList.toggle("unsure", empty > 0 && empty < 3));
+    if (empty && empty < 3) return toast("주유량, 금액, 카드를 모두 채우면 저장합니다");
+    url += "/fuel"; method = "PUT"; body = empty ? null : { liters: Number(sent[0]), amount: Number(sent[1]), card: sent[2] };
+  } else if (side) {
+    const day = cellOf(tr, side[1] + "_day").value, time = cellOf(tr, side[1] + "_time").value;
+    if (!day || !time) return back([el], "날짜와 시간은 비울 수 없습니다");
+    body = { [side[1] + "_at"]: `${day}T${time}` };
+  } else body = { [key]: el.type === "number" ? (el.value === "" ? null : Number(el.value)) : el.value };
+  saving = saving.then(() => postJSON(url, body, method)).then(t => {
+    els.forEach((x, i) => { x.dataset.was = sent[i]; });
+    tr.querySelector("[data-auto=dept]").textContent = t.dept;
+    tr.querySelector("[data-auto=distance]").textContent = t.distance == null ? "" : num(t.distance);
+    Object.assign(tripRows.find(x => x.id === id) || {}, t);  // '상세'를 열었을 때 옛 값이 나오지 않게
+    toast("저장했습니다");
+  }).catch(e => { if (els.every((x, i) => x.value === sent[i])) back(els, e.message); else toast(e.message, true); });
+}
+
+async function addRow(tr, button) {
+  const v = k => cellOf(tr, k).value;
+  const need = ["start_day", "start_time", "end_day", "end_time", "user", "destination"].find(k => !v(k).trim());
+  const bad = need ? cellOf(tr, need) : [...tr.querySelectorAll("[data-cell]")].find(x => !x.validity.valid);
+  if (bad) { bad.focus(); return toast(`${bad.getAttribute("aria-label")}: ${need ? "채워야 행을 더할 수 있습니다" : bad.validationMessage}`, true); }
+  const fuel = FUEL.map(v), n = fuel.filter(Boolean).length;
+  if (n && n < 3) return toast("주유량, 금액, 카드를 모두 채우거나 모두 비워 주세요", true);
+  const kmOf = k => v(k) === "" ? null : Number(v(k));
+  button.disabled = true;
+  try {
+    await postJSON("/api/logbook", { vehicle_id: tr.dataset.new, user: v("user"), destination: v("destination"), start_at: `${v("start_day")}T${v("start_time")}`, end_at: `${v("end_day")}T${v("end_time")}`,
+      start_km: kmOf("start_km"), end_km: kmOf("end_km"), fuel: n ? { liters: Number(fuel[0]), amount: Number(fuel[1]), card: fuel[2] } : null });
+    await route();
+    toast("운행 한 건을 더했습니다");
+  } catch (e) { button.disabled = false; toast(e.message, true); }
+}
+
+// 상세: 원본 사진, 촬영 시각, AI가 처음 읽은 값과 최종 값을 나란히 보고 고친다
+function detail(t) {
+  editing = t;
+  const personal = t.kind === "개인";
+  const inp = (f, type = "text", extra = "") => `<label>${LABEL[f]}<input data-e="${f}" type="${type}" value="${esc(t[f] ?? "")}" ${extra}></label>`;
+  const sel = (f, list) => `<label>${LABEL[f]}<select data-e="${f}">${options([...new Set([...list, t[f]])], t[f])}</select></label>`;
+  const shot = k => `<div><strong>${NAME[k]} 계기판</strong>
+      ${t[k + "_img"] ? `<img class="zoom" src="/img/${esc(t[k + "_img"])}" alt="${NAME[k]} 계기판 사진">` : `<p class="empty">사진 없음</p>`}
+      <p class="note">${shotTime(t[k + "_taken_at"], t[k + "_uploaded_at"]) || "사진 시각 기록 없음"}</p>
+      <p>최초 AI 인식값 <b>${t["ai_" + k + "_km"] == null ? "없음" : km(t["ai_" + k + "_km"])}</b> · 최종 입력값 <b>${t[k + "_km"] == null ? "미입력" : km(t[k + "_km"])}</b>
+        ${t.ai_diff.includes(k) ? `<span class="badge warn">사용자가 수정</span>` : ""}${t.unsure.includes(k) ? `<span class="badge warn">AI 확신 낮음</span>` : ""}</p></div>`;
+  $("dTitle").textContent = `운행 상세 · ${t.plate} ${t.model} · ${t.user}`;
+  $("dVerify").hidden = t.status !== "미확인";
+  $("dBody").innerHTML = `
+    <p class="note"><span class="badge ${STATE[t.status]}">${t.status}</span> <span class="badge info">주행거리 ${t.distance == null ? "계산 불가" : km(t.distance)}</span>
+      ${t.road_km ? `<span class="badge neutral">지도 경로 편도 ${num(t.road_km)} km</span>` : ""}
+      ${personal ? `<span class="badge info">유류환산 ${num(t.fuel)}원 · 경비 합계 ${num(t.expense)}원</span>` : ""}
+      ${t.prev_end != null ? `<span class="badge neutral">직전 운행 도착 ${km(t.prev_end)}</span>` : ""}
+      ${t.return_note ? `<span class="badge ${t.return_note.startsWith("본사 반납") ? "ok" : t.end_lat == null ? "neutral" : "warn"}">${esc(t.return_note)}</span>` : ""}</p>
+    ${t.checks.map(c => `<p class="note ${c.level === "err" ? "err" : ""}"><span class="badge ${c.level === "err" ? "danger" : "warn"}">${c.level === "err" ? "오류" : "확인"}</span> ${esc(c.msg)}</p>`).join("")}
+    <div class="photos">${shot("start")}${shot("end")}</div>
+    ${(t.receipts || []).length ? `<div class="row"><strong>통행·주차 영수증</strong>${t.receipts.map(x => `<img class="thumb zoom" src="/img/${esc(x)}" alt="통행·주차 영수증 사진">`).join("")}</div>` : ""}
+    ${(t.stops || []).map(s => `<div class="row">${s.img ? `<img class="thumb zoom" src="/img/${esc(s.img)}" alt="${esc(s.place)} 계기판 사진">` : ""}
+      <p><strong>경유지 ${esc(s.place)}</strong> ${when(s.at)}${s.km == null ? "" : ` · ${km(s.km)}`} <span class="badge ${s.planned || t.verified_at ? "ok" : "warn"}">${s.planned ? "예정된 경유" : t.verified_at ? "사후 승인됨" : "사후 승인 필요"}</span>${s.reason ? `<br>사유: ${esc(s.reason)}` : ""}</p></div>`).join("")}
+    <div class="grid3">
+      ${sel("user", meta.employees.map(e => e.name))}${inp("start_at", "datetime-local")}${inp("end_at", "datetime-local")}
+      ${inp("start_km", "number", 'min="0" step="1"')}${inp("end_km", "number", 'min="0" step="1"')}${inp("project", "text", 'maxlength="120" autocomplete="off"')}
+      ${inp("origin")}${inp("via")}${inp("destination")}${inp("reason", "text", 'maxlength="120" placeholder="갑자기 경유했거나 돌아간 까닭"')}
+      ${personal ? `${inp("doc_no")}${sel("account", meta.accounts)}${sel("trip_type", meta.trip_types)}${inp("client")}${COSTS.map(f => inp(f, "number", 'min="0" step="1"')).join("")}${inp("memo")}` : ""}
+    </div>
+    <p id="dMsg" class="note" role="alert"></p>
+    <div class="row">
+      ${t.gap_km ? `<button type="button" class="btn secondary" id="dFill">빠진 ${num(t.gap_km)} km를 미기록 운행으로 채우기</button>` : ""}
+      <button type="button" class="btn secondary" id="dDelete">이 기록 삭제</button></div>`;
+  $("detail").showModal();
+  findProjects($("dBody").querySelector("[data-e=project]"), meta.projects);
+}
+
+function formData() {
+  const out = {};
+  for (const el of $("dBody").querySelectorAll("[data-e]")) {
+    const f = el.dataset.e, v = el.value.trim();
+    out[f] = COSTS.includes(f) ? Math.trunc(Number(v || 0)) : f.endsWith("_km") ? (v === "" ? null : Math.trunc(Number(v))) : f === "end_at" ? v || null : el.value;
+  }
+  return out;
+}
+
+async function adminMap() {
+  const [data, cars] = await Promise.all([api("/api/map?" + qs({ ...F, kind: "법인" })), api("/api/vehicles?everything=true")]);
+  mapData = data;
+  const count = data.legs.reduce((n, g) => n + g.count, 0);
+  return `<section class="panel">
+    <div class="head"><h2>법인차량 운행 지도</h2><span class="badge info">구간 ${data.legs.length}개 · 운행 ${count}건</span></div>
+    ${filters(cars.filter(c => c.kind === "법인"), false)}
+    <div id="map"></div>
+    ${data.missing.length ? `<p class="note err">지도에서 위치를 찾지 못한 곳: ${esc(data.missing.join(", "))}. 주소나 널리 알려진 이름으로 적으면 표시됩니다</p>` : ""}
+  </section>
+  <section class="panel">
+    <div class="head"><h2>구간별 거리 비교</h2></div>
+    ${!data.legs.length ? `<p class="empty">지도에 표시할 운행이 없습니다</p>` : table(
+      ["구간", "#운행 횟수", "#계기판 거리 평균", "#지도 경로 편도", "비고"],
+      data.legs.map(g => `<tr><td>${g.stops.map(esc).join(" → ")}</td><td class="num">${g.count}회</td>
+        <td class="num ${g.note ? "diff" : ""}">${num(g.avg_km)} km</td><td class="num">${g.road_km == null ? "경로 없음" : num(g.road_km) + " km"}</td>
+        <td>${g.note ? `<span class="badge warn">확인</span> ${esc(g.note)}` : ""}</td></tr>`))}</section>`;
+}
+
+function drawMap() {
+  if (typeof L === "undefined") { $("map").innerHTML = `<p class="empty">지도를 불러오지 못했습니다. 인터넷 연결을 확인해 주세요</p>`; return; }
+  const map = L.map("map");
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "&copy; OpenStreetMap contributors" }).addTo(map);
+  const pts = [];
+  for (const g of mapData.legs) {
+    // 자주 다닌 구간일수록 굵게, 계기판 거리가 지도 거리와 안 맞는 구간은 붉게
+    L.polyline(g.path, { color: g.note ? "#9F1239" : "#003B90", weight: Math.min(3 + g.count, 9), opacity: 0.85 }).addTo(map)
+      .bindPopup(`<b>${g.stops.map(esc).join(" → ")}</b><br>${g.count}회 · 계기판 평균 ${num(g.avg_km)} km${g.road_km == null ? "" : ` · 지도 경로 편도 ${num(g.road_km)} km`}
+        ${g.note ? `<br>${esc(g.note)}` : ""}<hr>${g.trips.slice(0, 8).map(t => `${esc(t.day)} ${esc(t.plate)} ${esc(t.user)} ${num(t.distance)} km`).join("<br>")}`);
+    g.points.forEach((p, i) => L.circleMarker(p, { radius: 7, weight: 3, color: "#003B90", fillColor: i ? "#003B90" : "#FFFFFF", fillOpacity: 1 }).addTo(map).bindTooltip(esc(g.stops[i])));
+    pts.push(...g.path);
+  }
+  if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.15));
+  else map.setView([37.27, 127.11], 10);
+}
+
+// 차량 목록 -> 차량 하나를 고르면 세부 화면(정보, 정비 알림, 현황, 그 차량의 운행 기록)
+const MAINT = { "정비 필요": "danger", "주의": "warn", "양호": "ok" };
+const maintBadge = m => `<span class="badge ${MAINT[m.state]}">${m.state}</span>`;
+const maintForm = c => `<div class="row"><input type="date" value="${today()}" aria-label="${esc(c.plate)} 정비 날짜">
+  <input maxlength="80" placeholder="내용 (예: 엔진오일)" aria-label="${esc(c.plate)} 정비 내용">
+  <button type="button" class="btn secondary" data-m-add="${c.id}">정비 기록</button></div>`;
+const maintLog = c => c.history.length ? c.history.map(h => `<small>${esc(h.day)}${h.memo ? " · " + esc(h.memo) : ""}</small>`).join("") : "기록 없음";
+
+async function adminCars() {
+  const [list, maint] = await Promise.all([api("/api/vehicles"), api("/api/maintenance")]);
+  const cars = list.filter(c => c.kind === "법인"), state = Object.fromEntries(maint.map(m => [m.id, m]));
+  const car = cars.find(c => c.id === carView);
+  if (car) return carDetail(car, state[car.id]);
+  return `<section class="panel">
+    <div class="head"><h2>법인차량 목록</h2><div class="row">
+      <input id="newPlate" maxlength="12" placeholder="차량 번호" aria-label="새 차량 번호">
+      <input id="newModel" maxlength="30" placeholder="차종" aria-label="새 차량 차종">
+      <button type="button" class="btn primary" id="carAdd">차량 등록</button></div></div>
+    ${!cars.length ? `<p class="empty">등록된 법인차량이 없습니다</p>` : table(["차량 번호", "차종", "정비", "#마지막 계기판", "관리"], cars.map(c => c.id === editCar
+      ? `<tr><td><input id="ePlate" value="${esc(c.plate)}" maxlength="12" aria-label="차량 번호"></td>
+          <td><input id="eModel" value="${esc(c.model)}" maxlength="30" aria-label="차종"></td><td>${maintBadge(state[c.id])}</td><td class="num">${km(c.last_km)}</td>
+          <td><div class="row"><button type="button" class="btn secondary" data-car-save="${c.id}">저장</button>
+            <button type="button" class="btn secondary" data-car-edit="">그만</button></div></td></tr>`
+      : `<tr><td>${esc(c.plate)}${c.driver ? ` <span class="badge info">${esc(c.driver)} 운행 중</span>` : ""}</td><td>${esc(c.model)}</td><td>${maintBadge(state[c.id])}</td><td class="num">${km(c.last_km) || "기록 없음"}</td>
+          <td><div class="row"><button type="button" class="btn secondary" data-car-view="${c.id}">세부 보기</button>
+            <button type="button" class="btn secondary" data-car-edit="${c.id}">수정</button>
+            <button type="button" class="btn secondary" data-car-del="${c.id}">삭제</button></div></td></tr>`))}</section>`;
+}
+
+async function carDetail(c, m) {
+  const [rows, rvs] = await Promise.all([api("/api/trips?" + qs({ vehicle_id: c.id })), api("/api/reservations?upcoming=true")]);
+  tripRows = rows;
+  const mine = rvs.filter(r => r.vehicle_id === c.id && r.status !== "반려"), open = rows.find(t => t.status === "운행 중");
+  // 마지막 위치: 출발·경유지 도착·반납 때 한 번씩 받은 위치 가운데 가장 늦은 것. 운행 중에는 추적하지 않는다
+  spot = rows.flatMap(t => [[t.end_at, t.end_lat, t.end_lon, "반납"], [t.start_at, t.start_lat, t.start_lon, "출발"],
+    ...(t.stops || []).map(s => [s.at, s.lat, s.lon, `${s.place} 경유`])]).filter(x => x[0] && x[1] != null).sort((a, b) => a[0] < b[0] ? 1 : -1)[0] || null;
+  return `<section class="panel">
+    <div class="head"><h2>${esc(c.plate)} ${esc(c.model)}</h2><button type="button" class="btn secondary" data-car-view="">목록으로</button></div>
+    <p><span class="badge ${open ? "info" : "ok"}">${open ? `${esc(open.user)} 운행 중 · ${when(open.start_at)} 출발 · ${esc(open.destination)}` : "운행 중 아님"}</span>
+      <span class="badge neutral">마지막 계기판 ${km(c.last_km) || "기록 없음"}</span> <span class="badge neutral">운행 ${rows.length}건</span></p>
+    <div class="grid2wide"><div><strong>예약 현황</strong>${mine.map(r => `<p class="note">${span(r)} ${esc(r.user)} · ${esc(r.destination)} <span class="badge ${RV_STATE[r.status]}">${r.status}</span></p>`).join("") || `<p class="note">앞으로 잡힌 예약이 없습니다</p>`}</div>
+      <div><strong>마지막 위치</strong><p class="note">${spot ? `${when(spot[0])} ${esc(spot[3])} 때 받은 위치` : "위치 기록이 없습니다"}</p>${spot ? `<div id="map" class="small"></div>` : ""}</div></div></section>
+  <section class="panel">
+    <div class="head"><h2>정비 주기 알림</h2>${maintBadge(m)}</div>
+    ${maintBar(m)}
+    <div class="grid2wide"><div><strong>최근 정비 이력</strong><p class="note">${maintLog(m)}</p></div><div><strong>정비기록</strong>${maintForm(m)}</div></div></section>
+  <section class="panel"><div class="head"><h2>이 차량의 운행 기록</h2></div>${rows.length ? tripTable(rows) : `<p class="empty">운행 기록이 없습니다</p>`}</section>`;
+}
+
+// 예약 관리: 위에는 승인할 신청, 아래에는 차량별 전체 현황. 승인·반려(사유)·변경·취소를 한다
+async function reserveTable() {
+  const rows = await api("/api/reservations?upcoming=true"), wait = rows.filter(r => r.status === "승인 대기");
+  rvRows = rows;
+  const rest = rows.filter(r => r.status !== "승인 대기").sort((a, b) => a.kind.localeCompare(b.kind) || a.plate.localeCompare(b.plate) || a.start.localeCompare(b.start));
+  const way = r => [r.origin, r.via, r.destination].filter(Boolean).map(esc).join(" → ");
+  const cols = r => `<td><span class="badge ${r.kind === "법인" ? "info" : "neutral"}">${r.kind === "법인" ? "법인차량 예약" : "개인차량 이용 계획"}</span></td>
+    <td>${esc(r.plate)}<small>${esc(r.model)}</small></td><td>${esc(r.user)}</td><td>${span(r)}</td>
+    <td>${way(r)}${r.estimate ? `<small>${esc(r.estimate)}</small>` : ""}${r.cost ? `<small>통행료 등 ${num(r.cost)}원</small>` : ""}</td>`;
+  return `<div id="rvAll" class="stack"><section class="panel">
+    <div class="head"><h2>승인할 신청</h2><span class="badge ${wait.length ? "warn" : "ok"}">${wait.length ? `승인 대기 ${wait.length}건` : "승인 대기 없음"}</span></div>
+    ${!wait.length ? `<p class="empty">승인할 신청이 없습니다</p>` : table(["구분", "차량", "신청자", "시간", "구간", "승인"], wait.map(r => `<tr>${cols(r)}
+      <td><div class="row"><button type="button" class="btn secondary" data-rv-ok="${r.id}">승인</button>
+        <input maxlength="120" placeholder="반려 사유" aria-label="${esc(r.user)} 신청 반려 사유"><button type="button" class="btn secondary" data-rv-no="${r.id}">반려</button></div></td></tr>`))}</section>
+  <section class="panel">
+    <div class="head"><h2>차량별 예약 현황</h2><span class="badge info">앞으로 ${rest.length}건</span></div>
+    ${!rest.length ? `<p class="empty">앞으로 잡힌 예약이 없습니다</p>` : table(["구분", "차량", "예약자", "시간", "구간", "상태", "관리"],
+      rest.map(r => `<tr>${cols(r)}<td><span class="badge ${RV_STATE[r.status]}">${r.status}</span>${r.reason ? `<small>${esc(r.reason)}</small>` : ""}</td>
+        <td><div class="row"><button type="button" class="btn secondary" data-rv-edit="${r.id}">변경</button>
+          <button type="button" class="btn secondary" data-rv-cancel="${r.id}">취소</button></div></td></tr>`))}</section></div>`;
+}
+// 관리자가 사원을 골라 대신 넣거나 바꾼 예약은 바로 승인이다
+const adminReserve = async () => `${await reserveTable()}
+  <div class="head"><h2>사원 대신 예약·변경</h2><select id="rvUser" aria-label="예약자">${options(meta.employees.map(e => e.name), localStorage.user)}</select></div>
+  <div id="adminRv" class="stack"></div>`;
+
+// 마지막 정비 뒤 달린 거리 막대. 주의 기준에서 노랑, 정비 기준에서 빨강
+function maintBar(m) {
+  const { maint_warn: warn, maint_due: due } = meta.settings, pct = n => Math.min(100, n / due * 100);
+  return `<div class="gauge ${MAINT[m.state]}" role="img" aria-label="마지막 정비 뒤 ${num(m.since_km)} km, ${m.state}"><span style="width:${pct(m.since_km)}%"></span><i style="left:${pct(warn)}%"></i></div>
+    <p class="note">마지막 정비${m.last_day ? `(${esc(m.last_day)})` : ""} 뒤 <b>${num(m.since_km)} km</b></p>`;
+}
+
+async function adminMaint() {
+  const cars = await api("/api/maintenance"), s = meta.settings;
+  const due = cars.filter(c => c.state !== "양호");
+  return `<section class="panel">
+    <div class="head"><h2>정비 주기 알림</h2><span class="badge ${due.some(c => c.state === "정비 필요") ? "danger" : due.length ? "warn" : "ok"}">${due.length ? `알림 ${due.length}건` : "모두 양호"}</span></div>
+    ${due.length ? `<p class="note err">${esc(due.map(c => `${c.plate} ${c.state}`).join(" · "))}</p>` : ""}
+    ${!cars.length ? `<p class="empty">등록된 법인차량이 없습니다</p>` : table(["차량", "상태", "마지막 정비 뒤 이동거리", "최근 정비 이력", "정비기록"],
+      cars.map(c => `<tr><td>${esc(c.plate)}<small>${esc(c.model)}</small></td><td>${maintBadge(c)}</td><td class="wide">${maintBar(c)}</td><td>${maintLog(c)}</td><td>${maintForm(c)}</td></tr>`))}</section>
+  <section class="panel"><div class="head"><h2>알림 기준</h2><button type="button" class="btn secondary" id="saveMaint">기준 저장</button></div>
+    <div class="filters"><label>주의(노랑): 정비 뒤 (km)<input type="number" id="setWarn" min="100" step="500" value="${s.maint_warn}"></label>
+      <label>정비 필요(빨강): 정비 뒤 (km)<input type="number" id="setDue" min="100" step="500" value="${s.maint_due}"></label></div>
+    <p class="note">정비 기록이 없는 차량은 이 앱에 남은 운행부터 셉니다</p></section>`;
+}
+
+async function adminStats() {
+  const [cars, fuels] = await Promise.all([api("/api/stats"), api("/api/fuels")]);
+  return `<section class="panel">
+    <div class="head"><h2>차량 운영 현황</h2></div>
+    ${!cars.length ? `<p class="empty">등록된 법인차량이 없습니다</p>` : table(
+      ["차량", "#누적 운행거리", "#이용 횟수", "이용자와 이용 기간", "#주유량", "#주유금액", "카드 사용 구분"],
+      cars.map(c => `<tr><td>${esc(c.plate)}<small>${esc(c.model)}</small></td><td class="num">${num(c.distance)} km</td><td class="num">${c.trips}회</td>
+        <td>${c.users.map(u => `<small>${esc(u.user)} ${u.count}회 · ${u.first === u.last ? u.first : `${u.first} ~ ${u.last}`}</small>`).join("") || "기록 없음"}</td>
+        <td class="num">${c.liters.toLocaleString("ko-KR")} L</td><td class="num">${num(c.fuel_amount)}원</td>
+        <td>${["법인카드", "개인카드"].map(k => `<small>${k} ${c.card[k].count}건 · ${num(c.card[k].amount)}원</small>`).join("")}</td></tr>`))}</section>
+  <section class="panel">
+    <div class="head"><h2>주유 기록</h2></div>
+    ${!fuels.length ? `<p class="empty">등록된 주유 기록이 없습니다</p>` : table(["영수증", "주유일자", "차량", "등록자", "#주유량", "#주유금액", "결제 카드"],
+      fuels.map(f => `<tr><td>${thumb(f.image, "주유 영수증")}</td><td>${esc(f.day)}</td><td>${esc(f.plate)}<small>${esc(f.model)}</small></td><td>${esc(f.user)}</td>
+        <td class="num">${f.liters.toLocaleString("ko-KR")} L</td><td class="num">${num(f.amount)}원</td>
+        <td><span class="badge ${f.card === "법인카드" ? "info" : "neutral"}">${f.card}</span></td></tr>`))}</section>`;
+}
+
+// ERP API로 받은 조직도, 차량, 비용 계정. 서버가 메모리에만 두고 10분마다 다시 받는다
+const orgTree = (d, depth = 0) => `<details class="org"${depth < 2 ? " open" : ""}><summary>${esc(d.name)} <small>${d.count}명</small></summary>
+  ${d.people.length ? `<p class="note">${d.people.map(esc).join(" · ")}</p>` : ""}${d.children.map(c => orgTree(c, depth + 1)).join("")}</details>`;
+async function adminErp() {
+  const { org, vehicles, categories, public: open } = await api("/api/erp");
+  const show = (x, html) => x.error ? `<p class="note err">${esc(x.error)}</p>` : html();
+  return `<section class="panel"><div class="head"><h2>조직도</h2>${open ? `<span class="badge neutral">공개 주소라 이름을 가렸습니다</span>` : ""}</div>${show(org, () => orgTree(org))}</section>
+  <section class="panel"><div class="head"><h2>프로젝트 검색</h2></div>
+    <form class="filters" id="erpFind"><label>번호나 이름 두 글자 이상<input name="q" minlength="2" maxlength="50" required></label><button class="btn primary">찾기</button></form><div id="erpFound"></div></section>
+  <section class="panel"><div class="head"><h2>법인차량</h2>${open || vehicles.error ? "" : `<button type="button" class="btn secondary" id="erpCars">차량 목록에 없는 차량 넣기</button>`}</div>
+    ${show(vehicles, () => table(["차량 번호", "차종", "구분", "상태"], vehicles.map(v => `<tr><td>${esc(v.plate)}</td><td>${esc(v.model)}</td><td>${esc(v.type)}</td><td>${esc(v.status)}</td></tr>`)))}</section>
+  <section class="panel"><div class="head"><h2>비용 계정</h2></div>
+    ${show(categories, () => table(["계정", "세부 계정"], categories.map(c => `<tr><td>${esc(c.name)}</td><td class="why">${c.subs.map(esc).join(", ") || "없음"}</td></tr>`)))}</section>`;
+}
+view.addEventListener("submit", async e => {
+  if (e.target.id !== "erpFind") return;
+  e.preventDefault();
+  $("erpFound").innerHTML = `<p class="empty">찾는 중입니다</p>`;
+  try {
+    const names = await api("/api/erp/projects?q=" + encodeURIComponent(e.target.q.value.trim()));
+    $("erpFound").innerHTML = names.length ? table(["프로젝트"], names.map(n => `<tr><td class="why">${esc(n)}</td></tr>`)) : `<p class="empty">맞는 프로젝트가 없습니다</p>`;
+  } catch (err) { $("erpFound").innerHTML = `<p class="note err">${esc(err.message)}</p>`; }
+});
+
+const ADMIN = [["trips", "운행 기록", adminTrips], ["book", "운행기록부", adminBook], ["cars", "차량 목록", adminCars], ["reserve", "예약 관리", adminReserve],
+               ["map", "운행 지도", adminMap], ["maint", "정비 주기", adminMaint], ["stats", "운영 현황", adminStats], ["erp", "ERP", adminErp]];
+
+async function admin() {
+  const body = await ADMIN.find(t => t[0] === adminTab)[2]();
+  view.innerHTML = `<div class="head"><h1>관리자</h1>${tabs("tab", ADMIN, adminTab)}</div>
+    ${flash ? `<p class="note ${flash[1]}" role="alert">${esc(flash[0])}</p>` : ""}${body}`;
+  flash = null;
+  if (adminTab === "map") drawMap();
+  if (adminTab === "book") view.querySelectorAll("table.book tbody td").forEach(paint);
+  if (adminTab === "cars" && $("map") && spot && typeof L !== "undefined") {
+    const at = [spot[1], spot[2]], m = L.map("map").setView(at, 14);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "&copy; OpenStreetMap contributors" }).addTo(m);
+    L.circleMarker(at, { radius: 9, weight: 3, color: "#003B90", fillColor: "#003B90", fillOpacity: 1 }).addTo(m);
+  }
+  if (adminTab === "reserve") {
+    rvUI = mountReserve($("adminRv"), () => $("rvUser").value, { admin: true, onChange: async () => { $("rvAll").outerHTML = await reserveTable(); } });
+    $("rvUser").onchange = rvUI.refresh;
+    await rvUI.refresh();
+  }
+}
+
+async function route() {
+  // 관리자만 관리자 화면을 연다(서버도 따로 막는다). 주소에 화면 이름이 없으면 맡은 일에 맞는 화면으로
+  const page = meta.me.role !== "admin" ? "employee" : location.hash === "#employee" ? "employee" : "admin";
+  document.querySelectorAll(".nav a").forEach(a => a.classList.toggle("on", a.hash === "#" + page));
+  try {
+    await (page === "employee" ? employee() : admin());
+  } catch (e) {
+    view.innerHTML = `<section class="panel"><p class="note err">${esc(e.message)}</p></section>`;
+  }
+}
+
+// 관리자 화면의 버튼. 실패하면 이유를 화면 위에 적고 다시 그린다
+async function act(fn, done = "") {
+  try { const said = await fn(), text = typeof said === "string" && said ? said : done; flash = text ? [text, "ok"] : null; }
+  catch (e) { flash = [e.message, "err"]; }
+  await route();
+}
+
+view.addEventListener("click", async e => {
+  const t = e.target, d = t.dataset;
+  if (t.classList.contains("thumb")) zoom(t);
+  if (d.emp) { empTab = d.emp; route(); }
+  if (d.tab) {
+    adminTab = d.tab; carView = "";
+    if (d.tab === "map") view.innerHTML = `<section class="panel"><p class="empty">지도를 준비하는 중입니다. 처음 보는 장소는 한 곳에 1초쯤 걸립니다</p></section>`;
+    route();
+  }
+  if (d.addRow !== undefined) addRow(t.closest("tr"), t);
+  if (d.detail) detail(tripRows.find(x => x.id === d.detail));
+  if (d.verify) { t.disabled = true; act(() => postJSON(`/api/trips/${d.verify}/verify`, {})); }
+  if (d.fill) { t.disabled = true; act(() => postJSON(`/api/trips/${d.fill}/fill-gap`, {}), "빠진 구간을 '미기록 운행'으로 남겼습니다. 앞뒤 계기판 숫자가 이어집니다"); }
+  if (t.id === "verifyClean") { t.disabled = true; act(async () => `${(await postJSON("/api/trips/verify-clean?" + qs(F), {})).count}건을 확인 처리했습니다. 표시가 붙은 기록만 남았습니다`); }
+  if (t.id === "saveSettings") act(async () => { meta.settings = await postJSON("/api/settings", { ...meta.settings, rate: Math.trunc(Number($("setRate").value)), road_gap: Math.trunc(Number($("setGap").value)),
+    return_m: Math.trunc(Number($("setReturn").value)), home_lat: Number($("setLat").value), home_lon: Number($("setLon").value) }, "PUT"); }, "기준을 저장했습니다. 운행 기록의 표시와 유류환산에 바로 반영됩니다");
+  if (t.id === "setHome") {  // 본사 주차장에 서서 한 번 누르면 반납 위치 기준이 정확해진다
+    const say = text => { t.textContent = text; };
+    if (!navigator.geolocation) return say("이 기기는 위치를 알 수 없습니다");
+    say("위치 확인 중");
+    navigator.geolocation.getCurrentPosition(p => { $("setLat").value = p.coords.latitude.toFixed(5); $("setLon").value = p.coords.longitude.toFixed(5); say(`받았습니다(오차 ${Math.round(p.coords.accuracy)}m). 기준 저장을 누르세요`); },
+      () => say("위치 권한을 허용해 주세요"), { enableHighAccuracy: true, timeout: 8000 });
+  }
+  if (t.id === "analyzeAll") {
+    t.disabled = true;
+    const todo = tripRows.filter(needsAI);
+    let failed = 0;
+    for (const [i, x] of todo.entries()) {
+      t.textContent = `분석 중 ${i + 1}/${todo.length}`;
+      await postJSON(`/api/trips/${x.id}/analyze`, {}).catch(() => failed++);
+    }
+    flash = failed ? [`AI 분석 실패 ${failed}건. 사진을 확인하거나 다시 눌러 주세요`, "err"] : [`${todo.length}건을 분석했습니다`, "ok"];
+    route();
+  }
+  if (t.id === "erpCars") act(async () => `${(await postJSON("/api/erp/vehicles", {})).added}대를 차량 목록에 넣었습니다`);
+  if (t.id === "carAdd") act(() => postJSON("/api/vehicles", { plate: $("newPlate").value.trim(), model: $("newModel").value.trim() }).then(() => ""), "차량을 등록했습니다");
+  if (d.carEdit !== undefined) { editCar = d.carEdit; route(); }
+  if (d.carSave) act(async () => { await postJSON("/api/vehicles/" + d.carSave, { plate: $("ePlate").value.trim(), model: $("eModel").value.trim() }, "PUT"); editCar = ""; }, "차량 정보를 고쳤습니다");
+  if (d.carDel && armed(t, "한 번 더 누르면 삭제")) act(() => api("/api/vehicles/" + d.carDel, { method: "DELETE" }).then(() => ""), "차량을 삭제했습니다");
+  if (d.rvCancel && armed(t, "한 번 더 누르면 취소")) act(() => api(`/api/reservations/${d.rvCancel}?admin=true`, { method: "DELETE" }).then(() => ""), "예약을 취소했습니다");
+  if (d.carView !== undefined) { carView = d.carView; route(); }
+  if (d.rvOk) act(() => postJSON(`/api/reservations/${d.rvOk}/decide`, { ok: true }).then(() => ""), "신청을 승인했습니다");
+  if (d.rvNo) act(() => postJSON(`/api/reservations/${d.rvNo}/decide`, { ok: false, reason: t.parentElement.querySelector("input").value.trim() }).then(() => ""), "신청을 반려했습니다. 신청자 화면에 사유가 보입니다");
+  if (d.rvEdit) { const r = rvRows.find(x => x.id === d.rvEdit); $("rvUser").value = r.user; await rvUI.refresh(); rvUI.edit(r); }
+  if (d.mAdd) { const [day, memo] = t.parentElement.querySelectorAll("input"); act(() => postJSON("/api/maintenance", { vehicle_id: d.mAdd, day: day.value, memo: memo.value.trim() }).then(() => ""), "정비를 기록했습니다. 이 날짜 뒤 운행부터 거리를 다시 셉니다"); }
+  if (t.id === "saveMaint") act(async () => { meta.settings = await postJSON("/api/settings", { ...meta.settings, maint_warn: Math.trunc(Number($("setWarn").value)), maint_due: Math.trunc(Number($("setDue").value)) }, "PUT"); }, "정비 알림 기준을 저장했습니다");
+});
+view.addEventListener("focusout", e => { if (e.target.dataset.cell) { saveCell(e.target); paint(e.target.closest("td")); } });
+view.addEventListener("keydown", e => {  // Enter는 아래 칸으로. 한글을 조합하는 중의 Enter는 넘긴다
+  const key = e.target.dataset.cell;
+  if (!key || e.key !== "Enter" || e.isComposing) return;
+  e.preventDefault();
+  const tr = e.target.closest("tr"), next = tr.nextElementSibling && cellOf(tr.nextElementSibling, key);
+  if (tr.dataset.new) return addRow(tr, tr.querySelector("[data-add-row]"));
+  if (next && !next.disabled) { next.focus(); if (next.select) next.select(); } else e.target.blur();
+});
+view.addEventListener("change", e => {
+  if (e.target.tagName === "SELECT" && e.target.dataset.cell) { saveCell(e.target); paint(e.target.closest("td")); }  // 고르기 칸은 고르는 즉시
+  if (e.target.id === "restore" && e.target.files[0]) {
+    const form = new FormData();
+    form.append("file", e.target.files[0]);
+    const names = { vehicles: "차량", trips: "운행", reservations: "예약", fuels: "주유", maintenance: "정비" };
+    act(async () => "불러왔습니다. 새로 더한 기록: " + Object.entries((await api("/api/restore", { method: "POST", body: form })).added).map(([k, n]) => `${names[k]} ${n}건`).join(", "));
+  }
+  const f = e.target.dataset.f;
+  if (!f) return;
+  F[f] = e.target.value;
+  route();
+});
+
+// 상세 창의 버튼. 실패하면 창 안에 이유를 적는다
+$("detail").addEventListener("click", e => {
+  const t = e.target, id = editing && editing.id;
+  const run = async (fn, done) => {
+    try { await fn(); $("detail").close(); flash = [done, "ok"]; route(); }
+    catch (err) { $("dMsg").className = "note err"; $("dMsg").textContent = err.message; }
+  };
+  if (t.classList.contains("zoom")) zoom(t);
+  if (t.id === "dClose") $("detail").close();
+  if (t.id === "dSave") run(() => postJSON("/api/trips/" + id, formData(), "PUT"), "운행 기록을 고쳤습니다. AI가 처음 읽은 값은 그대로 남아 있습니다");
+  if (t.id === "dVerify") run(() => postJSON(`/api/trips/${id}/verify`, {}), "확인 처리했습니다");
+  if (t.id === "dFill") run(() => postJSON(`/api/trips/${id}/fill-gap`, {}), "빠진 구간을 '미기록 운행'으로 남겼습니다. 앞뒤 계기판 숫자가 이어집니다");
+  if (t.id === "dDelete" && armed(t, "한 번 더 누르면 삭제")) run(() => api("/api/trips/" + id, { method: "DELETE" }), "운행 기록을 삭제했습니다");
+});
+$("viewerClose").onclick = () => $("viewer").close();
+window.onhashchange = route;
+$("logout").onclick = logout;
+(async () => {
+  meta = await api("/api/meta");
+  fixUser(meta);
+  $("meName").textContent = meta.me.name;
+  $("navAdmin").hidden = meta.me.role !== "admin";
+  route();
+})();
+</script>
+</body>
+</html>

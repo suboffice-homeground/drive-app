@@ -1,0 +1,738 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>운행일지</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  .steps { display: flex; gap: 8px; margin: 0; padding: 0; list-style: none; }
+  .steps li { flex: 1; font: 600 14px/20px var(--font); color: var(--muted); }
+  .steps li::before { content: ""; display: block; height: 4px; margin-bottom: 6px; border-radius: 2px; background: var(--blue-200); }
+  .steps .done::before, .steps .on::before { background: var(--brand); }
+  .steps .on { color: var(--title); }
+  .actions #submit { flex: 1; max-width: 520px; }
+  .shoot > * { flex: 1 1 100%; }
+  .shoot { margin-top: 12px; }
+  h3 { margin: 16px 0 0; font: 600 16px/24px var(--font); color: var(--title); }
+  .plain { width: 100%; margin-top: 12px; border: 0; background: none; }
+  .shoot > div:empty, #fuelPrev:empty { display: none; }
+  .shoot > div:not(:empty) ~ label { flex: 1 1 0; }  /* 찍은 뒤에는 버튼 둘을 나란히 두어 숫자 칸이 바로 보이게 */
+  .shoot .thumb { width: 100%; height: 150px; object-fit: contain; }
+  details { margin-top: 12px; }
+  #planPanel.done { order: 1; }  /* 예약을 고른 뒤에는 차량과 목적지가 먼저 */
+  #formMsg { order: 2; }
+  summary { min-height: 52px; padding: 12px 0; font: 500 16px/28px var(--font); color: var(--title); cursor: pointer; }
+</style>
+</head>
+<body class="mobile">
+<header class="bar">
+  <h1>운행일지</h1>
+  <div class="row"><span id="who" hidden></span><select id="user" aria-label="사용자"></select>
+    <button type="button" class="btn secondary" id="logout">로그아웃</button></div>
+</header>
+<nav class="bar">
+  <div class="tabs" id="modes">
+    <button type="button" data-mode="start" class="on">출발</button>
+    <button type="button" data-mode="return" id="tabReturn">운행 중·반납</button>
+    <button type="button" data-mode="reserve">차량 예약</button>
+  </div>
+</nav>
+
+<main id="trip">
+  <ol class="steps" id="steps" hidden></ol>
+
+  <section class="panel" id="planPanel" hidden>
+    <div class="head"><h2>내 예약</h2></div>
+    <div id="planBody" class="cars"></div>
+  </section>
+
+  <section class="panel" id="openPanel" hidden>
+    <div class="head"><h2>운행 중인 차량</h2></div>
+    <div id="openList" class="cars"></div>
+  </section>
+
+  <section class="panel" id="finishPanel" hidden>
+    <div class="head"><h2 id="finishTitle">반납 (운행 종료)</h2><button type="button" class="btn secondary" id="finishStop">목록으로</button></div>
+    <p id="finishInfo" class="note"></p>
+  </section>
+
+  <div id="endSlot"></div>
+  <div id="stopSlot"></div>
+
+  <section class="panel" id="carPanel">
+    <div class="head">
+      <h2>차량</h2>
+      <div class="tabs" id="kinds">
+        <button type="button" data-kind="법인" class="on">법인차량</button>
+        <button type="button" data-kind="개인">개인차량</button>
+      </div>
+    </div>
+    <label>차량 선택<select id="vehicle"></select></label>
+    <p id="carNote" class="note"></p>
+    <div id="myCar" hidden>
+      <label for="plate">개인차량 등록</label>
+      <div class="row">
+        <input id="plate" maxlength="12" placeholder="차량 번호">
+        <input id="model" maxlength="30" placeholder="차종" aria-label="차종">
+        <button type="button" class="btn secondary" id="addCar">등록</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="startSlot"></div>
+
+  <section class="panel" id="checkPanel">
+    <div class="head"><h2>자가진단</h2><button type="button" class="btn secondary" id="checkAll">모두 이상 없음</button></div>
+    <div id="checks" class="stack"></div>
+    <p class="note">확인하지 않은 항목은 관리자 화면에 표시됩니다</p>
+  </section>
+
+  <section class="panel" id="fuelPanel" hidden>
+    <div class="head"><h2>주유·카드 사용</h2><span id="fuelState" class="badge neutral">주유 안 했으면 비워 두세요</span></div>
+    <div class="row shoot">
+      <div id="fuelPrev"></div>
+      <label class="btn secondary">영수증 촬영<input type="file" accept="image/*" capture="environment" data-fuel hidden></label>
+      <label class="btn secondary">사진 파일<input type="file" accept="image/*" data-fuel hidden></label>
+    </div>
+    <button type="button" class="btn secondary plain" id="fuelType">영수증 없이 직접 입력</button>
+    <div id="fuelFields" hidden>
+    <label>주유량 (L)<input id="liters" type="number" inputmode="decimal" min="0" step="0.01"></label>
+    <label>주유금액 (원)<input id="amount" type="number" inputmode="numeric" min="0" step="1"></label>
+    <label for="cards">카드 사용</label>
+    <div class="tabs" id="cards">
+      <button type="button" data-card="법인카드" class="on">법인카드</button>
+      <button type="button" data-card="개인카드">개인카드</button>
+    </div>
+    </div>
+    <p id="fuelMsg" class="note" role="alert"></p>
+  </section>
+
+  <section class="panel" id="costPanel" hidden>
+    <div class="head"><h2>개인차량 정산과 증빙</h2><span id="fuelCalc" class="badge neutral">유류환산 -</span></div>
+    <h3>통행료·주차 영수증</h3>
+    <div class="row shoot">
+      <label class="btn secondary">영수증 촬영<input type="file" accept="image/*" capture="environment" data-cost hidden></label>
+      <label class="btn secondary">사진 파일<input type="file" accept="image/*" data-cost hidden></label>
+    </div>
+    <div id="costList" class="cars"></div>
+    <p id="costMsg" class="note" role="alert"></p>
+    <label>업무 문서번호<input id="doc_no" maxlength="60" placeholder="예: 출장신청-2026-1219"></label>
+    <label>계정과목<select id="account"></select></label>
+    <label>외근/출장<select id="trip_type"></select></label>
+    <label>업체명<input id="client" maxlength="80" list="clients" placeholder="고르거나 직접 입력"></label>
+    <datalist id="clients"></datalist>
+    <details id="costs">
+    <summary>통행·주차·일비 등 비용이 있으면 입력</summary>
+    <label>통행요금 (원)<input id="toll" type="number" inputmode="numeric" min="0" step="1"></label>
+    <label>주차요금 (원)<input id="parking" type="number" inputmode="numeric" min="0" step="1"></label>
+    <label>일비 (원)<input id="daily" type="number" inputmode="numeric" min="0" step="1"></label>
+    <label>휴일 근무 (원)<input id="holiday" type="number" inputmode="numeric" min="0" step="1"></label>
+    <label>기타 (원)<input id="etc" type="number" inputmode="numeric" min="0" step="1"></label>
+    </details>
+    <label>적요<input id="memo" maxlength="200"></label>
+  </section>
+
+  <section class="panel" id="infoPanel">
+    <h2>운행 정보</h2>
+    <label id="reasonRow" hidden>예외 사유 (갑자기 경유했거나 돌아갔을 때만 한 줄)<input id="reason" maxlength="120" placeholder="예: 고객 요청으로 오산 경유"></label>
+    <label id="destRow">목적지<input id="destination" maxlength="80" placeholder="예: 수원 고객사"></label>
+    <details id="more">
+      <summary id="moreSum"></summary>
+      <label>출발지<input id="origin" maxlength="80" placeholder="예: 본사"></label>
+      <label>경유지 (있을 때만)<input id="via" maxlength="80" placeholder="예: 오산"></label>
+      <label>프로젝트<input id="project" maxlength="120" autocomplete="off" placeholder="두 글자 이상 적으면 ERP에서 찾습니다"></label>
+    </details>
+  </section>
+
+  <p id="formMsg" class="note" role="alert"></p>
+</main>
+
+<main id="reserve" hidden></main>
+
+<footer class="actions" id="actions">
+  <button type="button" class="btn secondary" id="prev" hidden>이전</button>
+  <button type="button" class="btn primary" id="submit">다음</button>
+</footer>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/static/common.js"></script>
+<script src="/static/reserve.js"></script>
+<script>
+// mode: 출발 / 운행 중·반납 / 차량 예약. task: 운행 중인 차량에 하는 일(finish 반납, stop 경유지 도착, fuel 주유 등록)
+let meta, mode = "start", kind = "법인", cars = [], openTrips = [], finishing = null, task = "", card = "법인카드", fuelShot = {}, costShots = [],
+  reserveUI, confirmed = "", used = [], plans = [], plan = null, planAsk = "ask",
+  step = 0, formNo = 0, reading = 0, saving = false, waiting = null;
+// 한 화면에 한 가지. 일(task)마다 단계 이름과 그 단계에 보일 칸. 칸은 숨기기만 하므로 오가도 적은 값이 남는다
+const STEPS = {
+  "": [["운행 정보", "planPanel", "carPanel", "infoPanel"], ["자가진단", "checkPanel"], ["계기판 사진", "startShot"]],
+  finish: [["자가진단", "checkPanel"], ["계기판 사진", "endShot"], ["주유·정산", "fuelPanel", "costPanel", "infoPanel"]],
+  stop: [["경유지", "stopShot"]],
+  fuel: [["주유", "fuelPanel"]],
+};
+const PANELS = [...new Set(Object.values(STEPS).flat().flatMap(x => x.slice(1)))];
+const last = () => STEPS[task].length - 1;
+const asking = () => mode === "start" && plans.length > 0 && planAsk !== "done";  // 예약부터 묻는 동안은 다른 칸을 숨긴다
+const shots = { start: {}, end: {}, stop: {} }, spots = {};
+const NAME = { start: "출발", end: "도착", stop: "경유지" };
+const TEXTS = ["origin", "via", "destination", "project"];
+const TITLE = { finish: "반납 (운행 종료)", stop: "경유지 도착", fuel: "주유 등록" };
+const RS = { "승인": "ok", "승인 대기": "warn", "반려": "danger" };
+const user = () => $("user").value;
+const say = (text, cls = "", id = "formMsg") => { $(id).className = "note " + cls; $(id).textContent = text; if (cls === "err") $(id).scrollIntoView({ block: "center" }); };
+const badge = (id, cls, text) => { $(id).className = "badge " + cls; $(id).textContent = text; };
+const val = id => $(id).value === "" ? null : Math.trunc(Number($(id).value));
+const carOptions = list => list.map(c => `<option value="${c.id}">${esc(c.plate)} · ${esc(c.model)}</option>`).join("");
+const kmText = n => n == null ? "거리 미입력" : num(n) + " km";
+const curKind = () => finishing ? finishing.kind : kind;
+const curCar = () => cars.find(c => c.id === $("vehicle").value);
+// 카메라 촬영과 기존 사진 파일 올리기를 둘 다 둔다. 숫자는 사진 없이 직접 적어도 된다
+const shotHTML = k => `
+  <section class="panel" id="${k}Shot">
+    <div class="head"><h2>${NAME[k]} 계기판</h2><span id="${k}State" class="badge neutral">사진 없음</span></div>
+    ${k === "stop" ? `<label>경유지<input id="stop_place" maxlength="80" placeholder="예: 오산"></label>` : ""}
+    <div class="row shoot"><div id="${k}Prev"></div>
+      <label class="btn secondary cam" id="${k}Cam"><span>계기판 촬영</span><input type="file" accept="image/*" capture="environment" data-shot="${k}" hidden></label>
+      <label class="btn secondary">사진 파일<input type="file" accept="image/*" data-shot="${k}" hidden></label></div>
+    <p id="${k}Time" class="note"></p>
+    <div id="${k}Vals">
+    <label>${NAME[k]} 누적 거리 (km)<input id="${k}_km" type="number" inputmode="numeric" min="0" step="1"></label>
+    <p id="${k}Note" class="note"></p>
+    <label>${NAME[k]} 일시<input id="${k}_at" type="datetime-local"></label>
+    </div>
+    ${k === "end" ? `<p class="note"><span id="distance" class="badge neutral">이동거리 -</span> <span id="place" class="badge neutral" hidden>반납 위치 확인 전</span></p>` : ""}
+    ${k === "stop" ? `<label>사유 (출발할 때 적지 않은 경유지면 한 줄)<input id="stop_reason" maxlength="120" placeholder="예: 자재 긴급 전달"></label>
+      <p class="note">출발할 때 적지 않은 경유지는 사유와 함께 남고 관리자가 사후 승인합니다</p>` : ""}
+  </section>`;
+
+// 화면 전환. 지금 단계의 칸만 보인다. 운행 중·반납은 차량을 고르기 전에는 목록만
+function show() {
+  const list = mode === "return" && !finishing, t = finishing, ask = asking();
+  const here = list ? [] : STEPS[task][step].slice(1);
+  $("trip").hidden = mode === "reserve";
+  $("reserve").hidden = mode !== "reserve";
+  document.querySelectorAll("#modes button").forEach(b => b.classList.toggle("on", b.dataset.mode === mode));
+  $("tabReturn").textContent = openTrips.length ? `운행 중·반납 ${openTrips.length}` : "운행 중·반납";
+  for (const id of PANELS) $(id).hidden = !here.includes(id) || (ask && id !== "planPanel");
+  if (curKind() !== "법인") $("fuelPanel").hidden = true;  // 주유는 법인차량만, 정산은 개인차량만 받는다
+  else $("costPanel").hidden = true;
+  $("openPanel").hidden = !list;
+  $("finishPanel").hidden = !t;
+  $("actions").hidden = mode === "reserve" || list || ask;
+  $("prev").hidden = step === 0;
+  $("steps").hidden = list || !last();
+  $("steps").innerHTML = STEPS[task].map(([name], i) => `<li class="${i < step ? "done" : i === step ? "on" : ""}"${i === step ? ' aria-current="step"' : ""}>${i + 1}. ${name}</li>`).join("");
+  // 반납할 때는 출발 때 적은 운행 정보를 접어 두고 사유만 앞에 둔다
+  $("reasonRow").hidden = task !== "finish";
+  if (task === "finish") $("moreSum").after($("destRow")); else $("more").before($("destRow"));
+  if (t) {
+    $("finishTitle").textContent = task === "finish" && t.kind === "개인" ? "도착 (운행 종료)" : TITLE[task];
+    $("finishInfo").textContent = `${t.plate} ${t.model} · 출발 ${when(t.start_at)} · ${kmText(t.start_km)} · ${t.destination}`;
+  }
+  drawPlan();
+  moreText();
+  recalc();
+}
+const moreText = () => {
+  $("moreSum").textContent = (task === "finish" ? `목적지 ${$("destination").value || "미입력"} · ` : "")
+    + `출발지 ${$("origin").value || "미입력"} · 경유지 ${$("via").value || "없음"} · ${$("project").value || "프로젝트 없음"} (고치기)`;
+};
+
+// 단계를 휴대폰 뒤로 가기와 맞춘다. 목록·첫 단계가 깊이 0이고, 할 일을 고르거나 '다음'을 누를 때마다 하나씩 쌓인다
+const depth = () => step + (task ? 1 : 0);
+const push = () => history.pushState({ d: depth() }, "");
+const rewind = n => n > 0 ? new Promise(ok => { waiting = ok; history.go(-n); setTimeout(() => { if (waiting === ok) { waiting = null; ok(); } }, 600); }) : Promise.resolve();
+async function home() { const n = depth(); resetForm(); await rewind(n); }
+addEventListener("popstate", e => {
+  const d = (e.state && e.state.d) || 0, s = d - (task ? 1 : 0);
+  if (waiting) { const ok = waiting; waiting = null; return ok(); }
+  if (!meta || d === depth()) return;
+  if (s < 0) resetForm();  // 첫 단계에서 뒤로 가면 목록
+  else if (s <= last() && (mode === "start" || task)) step = s;
+  else return rewind(d - depth());  // 이미 끝낸 화면으로 '앞으로' 가기는 되돌린다
+  show(); say(""); scrollTo(0, 0);
+});
+
+// 빠진 필수 값: [단계, 칸, 이유]. 앞 단계부터 본다
+function missing() {
+  const no = (id, text, at) => $(id).value.trim() ? null : [at, id, text];
+  if (!task) return no("vehicle", "차량을 선택해 주세요", 0) || no("destination", "목적지를 입력해 주세요", 0)
+    || (shots.start.image ? null : [2, "", "출발 계기판 사진을 등록해 주세요"]);
+  if (task === "finish") return (shots.end.image ? null : [1, "", "도착 계기판 사진을 등록해 주세요"])
+    || no("destination", "목적지를 입력해 주세요", 2) || (curKind() === "개인" ? no("origin", "개인차량은 출발지를 입력해 주세요", 2) : null);
+  return null;
+}
+async function complain([at, id, text]) {
+  const n = step - at;
+  step = at;
+  await rewind(n);
+  show();
+  if (id) { const box = $(id).closest("details"); if (box) box.open = true; $(id).focus({ preventScroll: true }); }
+  say(text, "err");
+}
+function next() {
+  const m = missing();
+  if (m && m[0] <= step) return complain(m);
+  step++; push(); show(); say(""); scrollTo(0, 0);
+}
+function buttons() {
+  const k = { startShot: "start", endShot: "end" }[STEPS[task][step][1]], need = !!k && !shots[k].image && !reading;
+  for (const x of ["start", "end", "stop"]) {
+    $(x + "Cam").className = `btn cam ${x === k && need ? "primary" : "secondary"}`;  // 사진 전에는 촬영이 주요 버튼이다
+    $(x + "Cam").firstChild.textContent = shots[x].image ? "다시 촬영" : "계기판 촬영";
+  }
+  $("submit").className = "btn " + (need ? "secondary" : "primary");
+  $("submit").disabled = saving || reading > 0;
+  $("submit").textContent = reading ? "사진 읽는 중" : step < last() ? "다음"
+    : confirmed ? (problems().length ? "그대로 저장" : "종료 확인")
+    : { "": "운행 시작", stop: "경유지 도착 기록", fuel: "주유 기록 저장", finish: curKind() === "개인" ? "도착하고 운행 종료" : "반납하고 운행 종료" }[task];
+}
+
+// 저장 전에 다시 볼 것: 거리 역전과 시간 오류. 그래도 저장하면 관리자 화면에 표시된다
+function problems() {
+  const s = finishing.start_km, e = val("end_km"), out = [], to = $("end_at").value;
+  if (s != null && e != null && e < s) out.push(`거리 역전: 도착 거리(${num(e)}km)가 출발 거리(${num(s)}km)보다 작습니다. 사진과 숫자를 다시 확인해 주세요.`);
+  if (to && to < finishing.start_at) out.push("시간 오류: 도착 일시가 출발 일시보다 빠릅니다.");
+  return out;
+}
+
+function recalc() {
+  const s = finishing ? finishing.start_km : val("start_km"), e = val("end_km");
+  const from = finishing ? finishing.start_at : $("start_at").value, to = $("end_at").value;
+  const dist = s != null && e != null && e >= s ? e - s : null;
+  $("end_km").classList.toggle("err", s != null && e != null && e < s);
+  if (s == null || e == null) badge("distance", "neutral", "이동거리 -");
+  else if (e < s) badge("distance", "danger", "거리 역전: 도착이 출발보다 작음");
+  else if (e === s) badge("distance", "warn", "이동거리 0 km: 같은 사진인지 확인");
+  else badge("distance", "info", `이동거리 ${num(dist)} km`);
+  // 시간과 거리로 본 평균 시속이 말이 안 되면 일시를 확인하게 한다
+  const hours = from && to ? (new Date(to) - new Date(from)) / 3600e3 : 0;
+  const speed = dist && hours > 0 ? dist / hours : 0;
+  $("endNote").className = "note" + (speed > meta.max_speed ? " err" : "");
+  $("endNote").textContent = speed > meta.max_speed ? `평균 시속 ${num(Math.round(speed))}km가 됩니다. 출발·도착 일시를 확인해 주세요` : "";
+  badge("fuelCalc", dist ? "info" : "neutral", dist ? `유류환산 ${num(dist)} km × ${num(meta.settings.rate)}원 = ${num(dist * meta.settings.rate)}원` : "유류환산 -");
+  // 출발 숫자가 직전 운행 도착과 이어지는지 바로 알려 준다
+  const car = curCar(), gap = car && car.last_km != null && val("start_km") != null ? val("start_km") - car.last_km : 0;
+  $("startNote").className = "note" + (gap ? " err" : "");
+  $("startNote").textContent = !gap ? "" : gap > 0
+    ? `직전 운행 도착(${num(car.last_km)}km)보다 ${num(gap)}km 많습니다. 숫자를 확인해 주세요. 맞다면 그대로 저장하면 관리자가 빠진 구간을 채웁니다`
+    : `직전 운행 도착(${num(car.last_km)}km)보다 ${num(-gap)}km 작습니다. 숫자를 확인해 주세요`;
+  // 숫자와 일시 칸은 사진을 올린 뒤에 보인다. 경유지는 사진 없이도 남길 수 있다
+  for (const k of ["start", "end"]) $(k + "Vals").hidden = !shots[k].image;
+  $("distance").hidden = !shots.end.image;
+  $("place").hidden = !(task === "finish" && curKind() === "법인");
+  confirmed = "";
+  buttons();
+}
+
+// 위치는 출발·경유지 도착·반납 순간에 한 번씩만 받는다(실시간 추적이 아니다). 못 받아도 저장은 되고 '미확인'으로 남는다
+function locate(k) {
+  delete spots[k];
+  const end = k === "end" && curKind() === "법인";
+  const fail = () => end && badge("place", "warn", "반납 위치 미확인: 위치 권한을 허용하면 확인됩니다");
+  if (!navigator.geolocation) return fail();
+  if (end) badge("place", "neutral", "반납 위치 확인 중");
+  navigator.geolocation.getCurrentPosition(p => {
+    const { latitude: lat, longitude: lon, accuracy } = p.coords, rad = x => x * Math.PI / 180, h = meta.settings;
+    spots[k] = { lat, lon, acc: Math.round(accuracy) };
+    if (!end) return;
+    const a = Math.sin(rad(h.home_lat - lat) / 2) ** 2 + Math.cos(rad(lat)) * Math.cos(rad(h.home_lat)) * Math.sin(rad(h.home_lon - lon) / 2) ** 2;
+    const m = 6371000 * 2 * Math.asin(Math.sqrt(a)), far = m - accuracy > h.return_m;
+    badge("place", far ? "danger" : "ok", far ? `본사 주차장에서 ${(m / 1000).toFixed(1)}km 떨어진 곳입니다` : `본사 주차장 반납 확인 (${num(Math.round(m))}m)`);
+  }, fail, { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 });
+}
+const spot = (k, pre) => spots[k] ? { [pre + "lat"]: spots[k].lat, [pre + "lon"]: spots[k].lon, [pre + "acc"]: spots[k].acc } : {};
+
+function setKind(k) {
+  kind = k;
+  document.querySelectorAll("#kinds button").forEach(b => b.classList.toggle("on", b.dataset.kind === kind));
+}
+async function loadCars() {
+  cars = await api("/api/vehicles?owner=" + encodeURIComponent(user()));
+  $("vehicle").innerHTML = carOptions(cars.filter(c => c.kind === kind)) || `<option value="">등록된 차량 없음</option>`;
+  $("myCar").hidden = kind !== "개인";
+  carNote();
+}
+function carNote(extra = "") {
+  const car = curCar(), out = car && car.driver && car.driver !== user();  // 다른 사람이 타고 나가 아직 반납하지 않은 차량
+  $("carNote").className = "note" + (out ? " err" : "");
+  $("carNote").textContent = [out ? `${car.driver} 님이 운행 중이고 아직 반납하지 않은 차량입니다` : "", extra,
+    car && car.last_km != null ? `직전 운행 도착 ${num(car.last_km)} km` : ""].filter(Boolean).join(" · ");
+}
+
+// 출발: 지금 시간대의 예약, 없으면 가장 가까운 예약을 보여 주고 맞는지 묻는다. 아니면 목록에서 고르거나 예약 없이 출발한다
+const nearest = () => {
+  const now = local(new Date());
+  return plans.find(r => r.start <= now && now <= r.end)
+    || [...plans].sort((a, b) => Math.abs(new Date(a.start) - Date.now()) - Math.abs(new Date(b.start) - Date.now()))[0];
+};
+async function loadPlans() {
+  plans = (await api("/api/reservations?upcoming=true&user=" + encodeURIComponent(user()))).filter(r => r.status !== "반려" && !used.includes(r.id));
+  plan = null; planAsk = "ask";
+}
+function drawPlan() {
+  $("planPanel").hidden = mode !== "start" || !plans.length || step > 0;
+  $("planPanel").classList.toggle("done", planAsk === "done");
+  if (!plans.length) return;
+  const line = r => `<strong>${span(r)}</strong> ${esc(r.plate)} ${esc(r.model)} · ${esc(r.destination || "행선지 미입력")} <span class="badge ${RS[r.status]}">${r.status}</span>`;
+  const near = nearest();
+  $("planBody").innerHTML = planAsk === "ask"
+    ? `<p>${line(near)}</p><p class="note">이 예약으로 출발합니까?</p>
+       <div class="row"><button type="button" class="btn primary" data-plan="${near.id}">예</button>
+         <button type="button" class="btn secondary" data-plan-ask="list">아니오 (목록으로)</button></div>`
+    : planAsk === "list"
+    ? plans.map(r => `<div class="car"><div>${line(r)}</div><button type="button" class="btn secondary" data-plan="${r.id}">선택</button></div>`).join("")
+      + `<div class="row"><button type="button" class="btn secondary" data-plan-ask="ask">뒤로</button>
+         <button type="button" class="btn secondary" data-plan="">예약 없이 출발</button></div>`
+    : `<p>${plan ? line(plan) : "예약 없이 출발합니다"}</p>
+       <div class="row"><button type="button" class="btn secondary" data-plan-ask="list">다른 예약 고르기</button></div>`;
+}
+async function choose(id) {
+  plan = plans.find(r => r.id === id) || null;
+  planAsk = "done";
+  if (plan) {
+    if (plan.kind !== kind) { setKind(plan.kind); await loadCars(); }
+    if (plan.vehicle_id) $("vehicle").value = plan.vehicle_id;
+    for (const f of ["origin", "via", "destination"]) if (plan[f]) $(f).value = plan[f];
+    carNote(plan.kind === "법인" ? `예약(${span(plan)})한 차량` : "");
+  }
+  show();
+}
+
+async function loadOpen() {
+  const all = await api("/api/trips?user=" + encodeURIComponent(user()));
+  openTrips = all.filter(t => t.status === "운행 중");
+  used = all.map(t => t.reservation_id).filter(Boolean);  // 이미 출발한 예약은 다시 묻지 않는다
+  // 경유지를 적어 둔 운행만 '경유지 도착'이 진하게 보인다. 흐린 버튼도 누를 수 있고, 그때는 사유를 적어 사후 승인을 받는다
+  $("openList").innerHTML = openTrips.map(t => `<div class="car">
+      <div><strong>${esc(t.plate)}</strong> ${esc(t.model)}<p class="note">출발 ${when(t.start_at)} · ${kmText(t.start_km)} · ${esc(t.destination)}${
+        t.via ? ` (경유 ${esc(t.via)})` : ""}${(t.stops || []).length ? ` · 경유 기록 ${t.stops.length}건` : ""}</p></div>
+      <div class="row"><button type="button" class="btn secondary${t.via ? "" : " ghost"}" data-task="stop" data-id="${t.id}">경유지 도착</button>
+        ${t.kind === "법인" ? `<button type="button" class="btn secondary" data-task="fuel" data-id="${t.id}">주유 등록</button>` : ""}
+        <button type="button" class="btn secondary" data-task="finish" data-id="${t.id}">${t.kind === "법인" ? "반납" : "도착 등록"}</button></div></div>`).join("")
+    || `<p class="empty">운행 중인 차량이 없습니다. '출발'에서 운행을 시작하세요</p>`;
+}
+
+function clearShot(k) {
+  shots[k] = {};
+  $(k + "_km").value = ""; $(k + "_km").className = "";
+  $(k + "Prev").innerHTML = ""; $(k + "Time").textContent = "";
+  $(k + "_at").value = k === "end" ? "" : local(new Date());
+  badge(k + "State", "neutral", "사진 없음");
+}
+
+async function upload(file, what) {
+  const form = new FormData();
+  form.append("file", file);
+  return api("/api/extract?kind=" + what, { method: "POST", body: form });
+}
+
+// 사진을 찍으면 바로 올려 AI가 누적거리를 읽는다. 읽은 숫자는 사용자가 확인하고 고칠 수 있고, 처음 읽은 값은 따로 남는다
+async function onPhoto(k, file) {
+  if (!file) return;
+  const no = formNo;
+  reading++;
+  $(k + "Prev").innerHTML = `<img class="thumb" src="${URL.createObjectURL(file)}" alt="${NAME[k]} 계기판 사진">`;
+  badge(k + "State", "info", "AI 인식 중");
+  say("");
+  buttons();
+  try {
+    const r = await upload(file, "odometer");
+    if (no !== formNo) return;
+    shots[k] = { image: r.image, ai_km: r.km, unsure: r.unsure, taken_at: r.taken_at, uploaded_at: r.uploaded_at };
+    $(k + "Time").textContent = shotTime(r.taken_at, r.uploaded_at);
+    // 일시는 자동으로 적는다: 사진에 촬영 시각이 있으면 그 시각, 없으면 지금. 사용자가 고칠 수 있다
+    const from = finishing ? finishing.start_at : "";
+    $(k + "_at").value = r.taken_at && r.taken_at >= from ? r.taken_at : local(new Date());
+    if (r.km != null) {
+      $(k + "_km").value = r.km;
+      $(k + "_km").classList.toggle("unsure", r.unsure);
+      badge(k + "State", r.unsure ? "warn" : "ok", r.unsure ? `확인 필요 · AI ${num(r.km)} km` : `AI 인식 ${num(r.km)} km · ${r.seconds}초 · ${r.by}`);
+    } else {
+      badge(k + "State", "warn", "확인 필요 · 직접 입력");
+      say(r.error, "err");
+    }
+  } catch (e) {
+    if (no !== formNo) return;
+    shots[k] = {};
+    badge(k + "State", "danger", "사진 오류");
+    say(e.message, "err");
+  }
+  reading--;
+  locate(k);
+  recalc();
+}
+
+// 주유 칸은 영수증을 찍었거나 직접 입력을 고른 뒤에만 보인다
+function fuelFields(on) { $("fuelFields").hidden = !on; $("fuelType").hidden = on; }
+$("fuelType").onclick = () => { fuelFields(true); $("liters").focus(); };
+
+function setCard(c) {
+  card = c;
+  document.querySelectorAll("#cards button").forEach(b => b.classList.toggle("on", b.dataset.card === card));
+}
+
+// 주유 영수증도 찍으면 AI가 주유량·금액·카드 종류를 채운다
+async function onFuelPhoto(file) {
+  if (!file) return;
+  const no = formNo;
+  reading++;
+  buttons();
+  $("fuelPrev").innerHTML = `<img class="thumb" src="${URL.createObjectURL(file)}" alt="주유 영수증 사진">`;
+  badge("fuelState", "info", "AI 인식 중");
+  say("", "", "fuelMsg");
+  try {
+    const r = await upload(file, "fuel");
+    if (no !== formNo) return;
+    fuelShot = { image: r.image, ai: r.ai };
+    if (r.ai) {
+      if (r.ai.liters) $("liters").value = r.ai.liters;
+      if (r.ai.amount) $("amount").value = r.ai.amount;
+      if (["법인카드", "개인카드"].includes(r.ai.card)) setCard(r.ai.card);
+      for (const f of ["liters", "amount"]) $(f).classList.toggle("unsure", r.ai.unsure.includes(f));
+      badge("fuelState", r.ai.unsure.length ? "warn" : "ok", r.ai.unsure.length ? `확인 필요 · ${r.seconds}초` : `AI 인식 완료 · ${r.seconds}초 · ${r.by}`);
+      if (!r.ai.card) say("영수증에서 카드 종류를 알 수 없습니다. 카드 사용을 골라 주세요", "", "fuelMsg");
+    } else {
+      badge("fuelState", "warn", "직접 입력");
+      say(r.error, "err", "fuelMsg");
+    }
+  } catch (e) {
+    if (no !== formNo) return;
+    fuelShot = {};
+    badge("fuelState", "danger", "사진 오류");
+    say(e.message, "err", "fuelMsg");
+  }
+  fuelFields(true);
+  reading--;
+  buttons();
+}
+
+// 통행료·주차 영수증: 찍을 때마다 AI가 종류와 금액을 읽어 해당 칸에 더한다. 숫자는 아래 칸에서 고칠 수 있다
+const COST_OF = { "통행료": "toll", "주차": "parking", "기타": "etc" };
+async function onCostPhoto(file) {
+  if (!file) return;
+  const no = formNo;
+  reading++;
+  buttons();
+  say("영수증을 읽는 중입니다", "", "costMsg");
+  try {
+    const r = await upload(file, "cost");
+    if (no !== formNo) return;
+    if (costShots.some(x => x.image === r.image)) say("이미 넣은 영수증입니다", "err", "costMsg");
+    else {
+      const read = r.ai && r.ai.amount > 0 ? r.ai : null;
+      costShots.push({ image: r.image });
+      if (read) $(COST_OF[read.item]).value = (val(COST_OF[read.item]) || 0) + read.amount;
+      $("costs").open = true;
+      $("costList").insertAdjacentHTML("beforeend", `<div class="car"><img class="thumb" src="/img/${esc(r.image)}" alt="영수증 사진"><b>${read ? `${read.item} ${num(read.amount)}원` : "금액 직접 입력"}</b></div>`);
+      say(!read ? r.error || "금액을 읽지 못했습니다. 아래 칸에 직접 적어 주세요" : read.unsure.length ? "글자가 흐립니다. 아래 금액이 맞는지 확인해 주세요" : "", read ? "" : "err", "costMsg");
+    }
+  } catch (e) {
+    if (no !== formNo) return;
+    say(e.message, "err", "costMsg");
+  }
+  reading--;
+  buttons();
+}
+
+const info = () => ({
+  ...Object.fromEntries(TEXTS.map(f => [f, $(f).value.trim()])),
+  ...(curKind() === "개인" ? { ...Object.fromEntries(PERSONAL.map(f => [f, $(f).value.trim()])), ...Object.fromEntries(COSTS.map(f => [f, val(f) || 0])) } : {}),
+});
+// 자가진단에서 확인하지 않은 항목
+const issues = () => [...document.querySelectorAll("#checks input")].filter(c => !c.checked).map(c => c.dataset.check);
+function drawChecks(which) {
+  $("checks").innerHTML = meta.checklist[which].map(c => `<label class="check"><input type="checkbox" data-check="${esc(c)}">${esc(c)}</label>`).join("");
+}
+// 주유 칸: 둘 다 비었으면 주유 안 함, 하나만 적었으면 오류
+function fueled() {
+  if (!$("liters").value && !$("amount").value) return false;
+  if (!(Number($("liters").value) > 0 && val("amount") > 0)) throw new Error("주유했다면 주유량과 주유금액을 둘 다 입력해 주세요");
+  return true;
+}
+const postFuel = (t, day) => postJSON("/api/fuels", { user: t.user, vehicle_id: t.vehicle_id, day, liters: Number($("liters").value),
+  amount: val("amount"), card, image: fuelShot.image || "", ai: fuelShot.ai || null, trip_id: t.id });
+
+async function finished(text, cls) {
+  await home();
+  mode = "return";  // 출발한 뒤에는 바로 운행 중 목록이 보인다
+  await reload();
+  show();
+  say(text, cls);
+  scrollTo(0, 0);
+}
+
+async function save() {
+  const t = finishing, lack = missing();
+  if (lack) return complain(lack);
+  if (task === "fuel") {  // 주유한 바로 그때 넣는다. 운행기록부의 이 운행 줄에 들어간다
+    if (!fueled()) throw new Error("주유량과 주유금액을 입력해 주세요");
+    const f = await postFuel(t, today());
+    return finished(`주유를 기록했습니다: ${f.liters} L ${num(f.amount)}원 (${f.card}). 운행기록부의 이 운행 줄에 들어갑니다`, "ok");
+  }
+  if (task === "stop") {
+    const place = $("stop_place").value.trim();
+    if (!place) throw new Error("경유지를 입력해 주세요");
+    const r = await postJSON(`/api/trips/${t.id}/stops`, { place, at: $("stop_at").value || null, km: val("stop_km"), ai_km: shots.stop.ai_km ?? null,
+      img: shots.stop.image || "", reason: $("stop_reason").value.trim(), ...(spots.stop ? { lat: spots.stop.lat, lon: spots.stop.lon } : {}) });
+    const last = r.stops.at(-1);
+    return finished(`경유지 도착을 기록했습니다: ${last.place}${last.km == null ? "" : ` · ${num(last.km)} km`}${
+      last.planned ? "" : " · 예정에 없던 경유라 관리자가 사유를 보고 승인합니다"}`, "ok");
+  }
+  const withFuel = task === "finish" && t.kind === "법인" && fueled();
+  // 종료는 한 번 더 물어본다. 거리 역전·시간 오류가 있으면 그 내용을 보여 주고 묻는다
+  const bad = task === "finish" ? problems() : [], ask = bad.join(" ") || (task === "finish" ? "운행을 종료하시겠습니까?" : "");
+  if (ask && confirmed !== ask) {
+    say(ask + (bad.length ? " 그대로 저장하려면 한 번 더 누르세요. 관리자 화면에 표시됩니다" : " 한 번 더 누르면 종료합니다"), bad.length ? "err" : "");
+    $("formMsg").scrollIntoView({ block: "center" });
+    confirmed = ask;
+    return;
+  }
+  // 사용자가 숫자를 고쳤으면 'AI 확신 없음' 표시를 뗀다
+  const unsure = k => !!shots[k].unsure && val(k + "_km") === shots[k].ai_km;
+  let r, fuel = "";
+  if (t) {
+    r = await postJSON(`/api/trips/${t.id}/finish`, { end_at: $("end_at").value || null, end_img: shots.end.image, end_km: val("end_km"),
+      ai_end_km: shots.end.ai_km ?? null, end_taken_at: shots.end.taken_at || "", end_uploaded_at: shots.end.uploaded_at || "",
+      ...spot("end", "end_"), end_unsure: unsure("end"), end_issues: issues(), receipts: costShots.map(x => x.image), reason: $("reason").value.trim(), ...info() });
+    // 반납하면서 적은 주유·카드 사용은 이 운행에 붙어 운행기록부에 같이 나온다
+    if (withFuel) fuel = await postFuel(r, r.end_at.slice(0, 10))
+      .then(f => ` · 주유 ${f.liters} L ${num(f.amount)}원 (${f.card})`, e => ` · 주유 기록은 저장하지 못했습니다: ${e.message}`);
+  } else {
+    r = await postJSON("/api/trips", { user: user(), vehicle_id: $("vehicle").value, start_at: $("start_at").value,
+      start_img: shots.start.image, start_km: val("start_km"), ai_start_km: shots.start.ai_km ?? null,
+      start_taken_at: shots.start.taken_at || "", start_uploaded_at: shots.start.uploaded_at || "",
+      unsure: ["start"].filter(unsure), ...spot("start", "start_"), start_issues: issues(), reservation_id: plan ? plan.id : "", ...info() });
+    localStorage.origin = r.origin; localStorage.project = r.project;
+  }
+  const flags = r.checks.map(c => c.msg).join(" / ");
+  await finished(r.status === "운행 중" ? `운행을 시작했습니다: ${r.plate} → ${r.destination}. 주유나 경유지 도착, 반납은 이 목록에서 고르세요`
+    : `운행기록부에 기록했습니다: ${r.plate} ${r.destination} · ${r.distance == null ? "거리 확인 필요" : num(r.distance) + " km"}${fuel}${r.return_note ? " · " + r.return_note : ""}${flags ? " · 확인 필요: " + flags : ""}`, flags ? "err" : "ok");
+}
+
+function resetForm() {
+  finishing = null; task = ""; step = 0; formNo++; reading = 0; fuelShot = {}; costShots = []; $("costList").innerHTML = ""; say("", "", "costMsg"); fuelFields(false); plan = null; planAsk = "ask";
+  $("more").open = $("costs").open = false;
+  for (const k of Object.keys(spots)) delete spots[k];
+  for (const k of ["start", "end", "stop"]) clearShot(k);
+  for (const f of ["via", "destination", ...COSTS, "doc_no", "client", "memo", "liters", "amount", "reason", "stop_place", "stop_reason"]) { $(f).value = ""; $(f).classList.remove("unsure"); }
+  $("origin").value = localStorage.origin || meta.home;
+  $("fuelPrev").innerHTML = "";
+  badge("fuelState", "neutral", "주유 안 했으면 비워 두세요");
+  badge("place", "neutral", "반납 위치 확인 전");
+  say("", "", "fuelMsg");
+  setCard("법인카드");
+  drawChecks("start");
+}
+
+const reload = async () => { await Promise.all([loadCars(), loadOpen()]); await loadPlans(); };
+
+// 운행 중인 차량에서 할 일을 고른다: 반납(finish), 경유지 도착(stop), 주유 등록(fuel)
+function pick(t, what) {
+  resetForm();
+  finishing = t; task = what;
+  if (what === "finish") {  // 출발 때 적어 둔 운행 정보를 불러와 마저 채운다
+    for (const f of [...TEXTS, ...PERSONAL, "reason"]) if (t[f]) $(f).value = t[f];
+    for (const f of COSTS) $(f).value = t[f] || "";
+    $("costs").open = COSTS.some(f => t[f]);
+    drawChecks("end");
+    locate("end");
+  }
+  if (what === "stop") { $("stop_place").value = t.via; locate("stop"); }
+  if (what === "fuel") badge("fuelState", "neutral", "영수증을 찍으면 AI가 채웁니다");
+}
+
+// 탭을 누르면 그 화면으로 간다
+async function enter(m) {
+  await home();
+  mode = m;
+  if (m === "reserve") { show(); return reserveUI.refresh(); }
+  if (m === "start") { await loadPlans(); locate("start"); }
+  show();
+  say("");
+}
+
+(async () => {
+  meta = await api("/api/meta");
+  fixUser(meta);
+  $("logout").onclick = logout;
+  $("user").innerHTML = options(meta.employees.map(e => e.name), localStorage.user);
+  $("user").hidden = meta.employees.length < 2;  // 고를 사람이 없으면 이름만 보인다
+  $("who").hidden = !$("user").hidden;
+  $("who").textContent = meta.employees[0].name;
+  $("project").value = localStorage.project || meta.projects[0];
+  findProjects($("project"), meta.projects);
+  $("account").innerHTML = options(meta.accounts, "여비교통비");
+  $("trip_type").innerHTML = options(meta.trip_types, "국내출장");
+  $("clients").innerHTML = meta.clients.map(c => `<option value="${esc(c)}">`).join("");
+  $("startSlot").outerHTML = shotHTML("start");
+  $("endSlot").outerHTML = shotHTML("end");
+  $("stopSlot").outerHTML = shotHTML("stop");
+  reserveUI = mountReserve($("reserve"), user);
+
+  $("user").onchange = async () => {
+    localStorage.user = user();
+    await reload();
+    enter(mode);
+  };
+  $("modes").onclick = e => {
+    const m = e.target.dataset.mode;
+    if (m && !(m === "start" && mode === "start")) enter(m);  // 적던 중에 같은 탭을 눌러도 지워지지 않는다
+  };
+  $("kinds").onclick = async e => {
+    if (!e.target.dataset.kind) return;
+    setKind(e.target.dataset.kind);
+    await loadCars();
+    show();
+  };
+  $("vehicle").onchange = () => { carNote(); recalc(); };
+  $("addCar").onclick = async () => {
+    try {
+      const v = await postJSON("/api/vehicles", { plate: $("plate").value.trim(), model: $("model").value.trim(), kind: "개인", owner: user() });
+      $("plate").value = ""; $("model").value = "";
+      await loadCars();
+      $("vehicle").value = v.id;
+      say(`개인차량을 등록했습니다: ${v.plate} ${v.model}`, "ok");
+    } catch (e) { say(e.message, "err"); }
+  };
+  document.addEventListener("change", e => {
+    const d = e.target.dataset;
+    if (d.shot) { onPhoto(d.shot, e.target.files[0]); e.target.value = ""; }
+    if (d.fuel !== undefined) { onFuelPhoto(e.target.files[0]); e.target.value = ""; }
+    if (d.cost !== undefined) { onCostPhoto(e.target.files[0]); e.target.value = ""; }
+  });
+  for (const k of ["start", "end", "stop"]) {
+    $(k + "_km").oninput = () => { $(k + "_km").classList.remove("unsure"); recalc(); };
+    $(k + "_at").onchange = recalc;
+  }
+  $("planBody").onclick = e => {
+    const d = e.target.dataset;
+    if (d.plan !== undefined) choose(d.plan);
+    if (d.planAsk) { planAsk = d.planAsk; show(); }
+  };
+  $("openList").onclick = e => {
+    const b = e.target.closest("[data-task]"), t = b && openTrips.find(x => x.id === b.dataset.id);
+    if (t) { pick(t, b.dataset.task); push(); show(); say(""); scrollTo(0, 0); }
+  };
+  $("finishStop").onclick = async () => { await home(); show(); say(""); };
+  $("prev").onclick = () => history.back();
+  $("infoPanel").addEventListener("input", moreText);
+  $("checkAll").onclick = () => document.querySelectorAll("#checks input").forEach(c => { c.checked = true; });
+  $("cards").onclick = e => { if (e.target.dataset.card) setCard(e.target.dataset.card); };
+  $("submit").onclick = async () => {
+    if (step < last()) return next();
+    saving = true; buttons();
+    try { await save(); }
+    catch (e) { say(e.message, "err"); }
+    saving = false; buttons();
+  };
+
+  history.scrollRestoration = "manual";
+  history.replaceState({ d: 0 }, "");
+  await reload();
+  await enter(openTrips.length ? "return" : "start");  // 운행 중인 차량이 있으면 그 목록부터
+})();
+</script>
+</body>
+</html>

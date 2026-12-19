@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>법인차량 운행일지 로그인</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="mobile login">
+<main>
+  <h1 id="title">법인차량 운행일지</h1>
+  <section class="panel">
+    <div class="tabs" id="modes">
+      <button type="button" data-mode="user" class="on">사용자</button>
+      <button type="button" data-mode="admin">관리자</button>
+      <button type="button" data-mode="signup">회원가입</button>
+    </div>
+    <form id="form">
+      <label>아이디<input id="login" name="username" maxlength="20" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+      <label>비밀번호<input id="password" name="password" type="password" maxlength="100" autocomplete="current-password" required></label>
+      <div id="more" hidden>
+        <label>비밀번호 확인<input id="again" type="password" maxlength="100" autocomplete="new-password"></label>
+        <label>이름<input id="name" maxlength="20" autocomplete="name" placeholder="운행기록부에 적히는 이름"></label>
+        <label>부서<input id="dept" maxlength="20" placeholder="예: 영업팀"></label>
+        <p class="note">아이디는 영문·숫자 3자 이상, 비밀번호는 4자 이상입니다. 다른 곳에서 쓰는 비밀번호는 쓰지 마세요</p>
+      </div>
+      <p id="msg" class="note err" role="alert"></p>
+      <button class="btn primary wide" id="go">로그인</button>
+    </form>
+  </section>
+</main>
+<script src="/static/common.js"></script>
+<script>
+let mode = "user";
+// 앱(/m)은 사용자만, 웹은 사용자와 관리자가 로그인한다. 서버도 따로 막는다
+const isApp = IN_APP;
+if (isApp) { document.querySelector("[data-mode=admin]").remove(); document.querySelector("[data-mode=user]").textContent = "로그인"; }
+$("title").textContent = isApp ? "운행일지 앱" : "법인차량 운행일지";
+const enter = u => location.replace(isApp ? "/m" : u.role === "admin" ? "/#admin" : "/#employee");
+
+async function send(url, body) {
+  $("msg").textContent = "";
+  $("go").disabled = true;
+  try { enter(await postJSON(url, body)); }
+  catch (e) { $("msg").textContent = e.message; }
+  $("go").disabled = false;
+}
+$("modes").onclick = e => {
+  if (!e.target.dataset.mode) return;
+  mode = e.target.dataset.mode;
+  document.querySelectorAll("#modes button").forEach(b => b.classList.toggle("on", b.dataset.mode === mode));
+  $("more").hidden = mode !== "signup";
+  $("name").required = $("again").required = mode === "signup";
+  $("password").autocomplete = mode === "signup" ? "new-password" : "current-password";
+  $("go").textContent = { user: "로그인", admin: "관리자 로그인", signup: "가입하고 시작" }[mode];
+  $("msg").textContent = "";
+};
+$("form").onsubmit = e => {
+  e.preventDefault();
+  const body = { login: $("login").value.trim(), password: $("password").value };
+  if (mode !== "signup") return send("/api/login", { ...body, role: mode });
+  if ($("again").value !== body.password) { $("msg").textContent = "비밀번호가 서로 다릅니다"; return; }
+  send("/api/signup", { ...body, name: $("name").value.trim(), dept: $("dept").value.trim() });
+};
+</script>
+</body>
+</html>
